@@ -1,0 +1,23 @@
+{
+  "name": "ersi",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "E-RSI: Pi-backed closed-loop driver for llm-rsi inference engine parameter self-optimization.",
+  "bin": {
+    "ersi": "./bin/ersi"
+  },
+  "scripts": {
+    "test": "node --test \"test/*.test.mjs\"",
+    "typecheck": "tsc -p tsconfig.json"
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "@types/node": "^24",
+    "typescript": "^5.9"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "packageManager": "pnpm@12.21.0"
+}
