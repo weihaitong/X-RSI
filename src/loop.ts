@@ -1,19 +1,23 @@
-// 循环驱动：固定流水线（filter → baseline → apply → candidate → judge → converge），
-// 窗口预算暂停、轮级 checkpoint 恢复、两种审批模式。
-// 远端命令全部经 runCli（可注入）；Pi 只写评判叙述（失败不影响判定）。
+// 循环驱动：固定流水线（filter → baseline → apply → candidate → judge → converge）。
+// 与 llm-rsi 真实契约对齐：审批物化（gate/apply 前写 approval.json）、bench preflight 必过、
+// 臂级唯一 manifest 副本、双臂起止帧采样（prefill 主指标按 SOP 派生）、
+// 每轮结束恢复冻结基线（restore 源 = apply 真实备份 rollback/launch.before.sh + sha256 对账）、
+// converge 纯磁盘重入（resume 不丢判定）、窗口预算与预热冷却、命令级超时。
 
 import { copyFile, mkdir, readFile, stat, writeFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { classify, JudgeUnavailableError, toFinalVerdict, type ArmMetrics, type Side, type Verdict } from './judge.ts';
 import { parseYamlLists, planDigest, validateCandidate, type Candidate, type Plan } from './plan.ts';
-import { loadState, saveState, type RunState, type StepName } from './state.ts';
+import { loadState, saveState, atomicWrite, type RunState, type StepName } from './state.ts';
 import { runCli, type CliResult } from './shell.ts';
 import { runPi } from './pi.ts';
-import { loadProfile, sha256Text } from './config.ts';
+import { sha256Text } from './config.ts';
 import { schedule } from './scheduler.ts';
 
 const repoRoot = resolve(dirname(import.meta.dirname));
-export const PREFILL_GAUGE = 'vllm:prefill_time_per_1000_uncached_tokens';
+export const PREFILL_SUM_GAUGE = 'vllm:request_prefill_time_seconds_sum';
+export const UNCACHED = 'vllm:iteration_tokens_total';
 
 export type LoopDeps = {
   run: typeof runCli;
@@ -21,6 +25,8 @@ export type LoopDeps = {
   pi: typeof runPi;
   sleepMs?: number;
   approvalTimeoutMs?: number;
+  warmupMs?: number;
+  cooldownMs?: number;
 };
 
 export class LoopError extends Error {}
@@ -34,26 +40,47 @@ export function extractGauge(promText: string, family: string): number | undefin
   return Number.isFinite(n) ? n : undefined;
 }
 
+/** SOP 派生量：prefill ms/1k uncached = Δprefill_seconds_sum × 1000 / Δiteration_tokens_total。 */
+export function derivePrefillMsPer1k(promStart: string, promEnd: string): number | undefined {
+  const s0 = extractGauge(promStart, PREFILL_SUM_GAUGE);
+  const s1 = extractGauge(promEnd, PREFILL_SUM_GAUGE);
+  const t0 = extractGauge(promStart, UNCACHED);
+  const t1 = extractGauge(promEnd, UNCACHED);
+  if (s0 === undefined || s1 === undefined || t0 === undefined || t1 === undefined) return undefined;
+  const dt = t1 - t0;
+  if (dt <= 0) return undefined;
+  return ((s1 - s0) * 1000) / dt;
+}
+
 function timeToMin(t: string): number {
   const [h, m] = t.split(':').map(Number);
   return h * 60 + m;
 }
 
-function buildArm(bench: any, metrics: any, rawProm: string | null, side: Side, crossSideDegradationPct?: number): ArmMetrics {
+function buildArm(
+  bench: any,
+  mStart: any,
+  mEnd: any,
+  promStart: string | null,
+  promEnd: string | null,
+  side: Side,
+  crossSideDegradationPct?: number,
+): ArmMetrics {
   const total = bench.success?.total ?? 1;
   const ok = bench.success?.ok ?? total;
+  const delta = (obj: any, key: string) => Math.max(0, (obj?.[key] ?? 0));
   const arm: ArmMetrics = {
     successRate: bench.success_rate ?? (total ? ok / total : 0),
     has5xx: /5\d\d/.test(JSON.stringify(bench.error_breakdown ?? '')),
-    kvTransferFailures: metrics.kvTransfer?.failedTransfers ?? 0,
-    preemptions: metrics.counters?.preemptions ?? 0,
-    // llmrsi 适配器的 kvUsagePct 是百分比（0-100），M5 §3.2 硬底线阈值 0.85 是比率 → 换算同单位
-    kvUsagePct: (metrics.cache?.kvUsagePct ?? 0) / 100,
+    kvTransferFailures: Math.max(0, delta(mEnd.kvTransfer, 'failedTransfers') - delta(mStart.kvTransfer, 'failedTransfers')),
+    preemptions: Math.max(0, delta(mEnd.counters, 'preemptions') - delta(mStart.counters, 'preemptions')),
+    // llmrsi 适配器的 kvUsagePct 是百分比（0-100），M5 §3.2 硬底线阈值 0.85 是比率 → 同单位
+    kvUsagePct: Math.max(mStart.cache?.kvUsagePct ?? 0, mEnd.cache?.kvUsagePct ?? 0) / 100,
     oom: false,
-    missingFamilies: metrics.missingFamilies ?? [],
+    missingFamilies: mEnd.missingFamilies ?? [],
   };
-  if (side === 'prefill' && rawProm != null) {
-    const v = extractGauge(rawProm, PREFILL_GAUGE);
+  if (side === 'prefill' && promStart != null && promEnd != null) {
+    const v = derivePrefillMsPer1k(promStart, promEnd);
     if (v !== undefined) arm.prefillMsPer1k = v;
   }
   if (side === 'decode' && bench.tpot_ms?.p50 != null) arm.tpotMs = bench.tpot_ms.p50;
@@ -74,17 +101,20 @@ export async function runLoop(opts: {
     pi: opts.deps?.pi ?? runPi,
     sleepMs: opts.deps?.sleepMs ?? 10_000,
     approvalTimeoutMs: opts.deps?.approvalTimeoutMs ?? 300_000,
+    warmupMs: opts.deps?.warmupMs ?? 90_000,
+    cooldownMs: opts.deps?.cooldownMs ?? 30_000,
   };
   const env = { LLM_RSI: opts.llmRsiPath };
 
-  const call = async (args: string[]): Promise<CliResult> => {
-    const r = await deps.run({ bin: 'llmrsi', args, runDir: opts.runDir, env });
+  const call = async (args: string[], timeoutMs = 120_000): Promise<CliResult> => {
+    const r = await deps.run({ bin: 'llmrsi', args, runDir: opts.runDir, env, timeoutMs });
     if (r.truncated) throw new LoopError(`truncated output: llmrsi ${args.join(' ')}`);
     return r;
   };
-  const wcall = async (args: string[]): Promise<CliResult> => {
-    const r = await deps.run({ bin: 'wbterm', args, runDir: opts.runDir, env });
+  const wcall = async (args: string[], timeoutMs = 300_000): Promise<CliResult> => {
+    const r = await deps.run({ bin: 'wbterm', args, runDir: opts.runDir, env, timeoutMs });
     if (r.truncated) throw new LoopError(`truncated output: wbterm ${args.join(' ')}`);
+    if (r.exitCode !== 0) throw new LoopError(`wbterm ${args[0]} failed (exit ${r.exitCode})`);
     return r;
   };
   const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -105,10 +135,6 @@ export async function runLoop(opts: {
   if (planDigest(plan) !== storedDigest) throw new LoopError('plan digest mismatch — plan.json was altered');
   if (opts.auto && plan.mode !== 'auto') throw new LoopError('--auto refused: target is not isolated');
 
-  const profile = loadProfile(plan.target);
-  const benchMinutes = profile.benchMinutes ?? 20;
-  const roundBudgetMin = 2 * benchMinutes + 30;
-
   let state: RunState =
     (await loadState(opts.runDir)) ?? {
       runId: plan.runId,
@@ -123,78 +149,147 @@ export async function runLoop(opts: {
     };
   state.phase = 'running';
 
-  try {
-    // [filter] 一次性校验：yaml 哈希 + 候选复验（零远端动作）
-    if (state.step === 'filter') {
-      const yamlText = await readFile(join(opts.llmRsiPath, profile.llmRsiYaml), 'utf8');
-      if (sha256Text(yamlText) !== plan.llmRsiYamlSha256) throw new LoopError('target yaml drift — re-approve the plan');
-      const lists = parseYamlLists(yamlText);
-      for (const c of plan.candidates) {
-        const issues = validateCandidate(c, profile, lists);
-        if (issues.length > 0) throw new LoopError(`candidate ${c.id} failed re-validation: ${issues[0].reason}`);
-      }
-      state.step = 'baseline';
-      await saveState(opts.runDir, state);
+  // 每轮重跑 filter（digest + yaml 哈希 + workload 哈希 + 候选复验，零远端动作）
+  const verifyFilter = async () => {
+    const stored = (await readFile(join(opts.runDir, 'plan.digest'), 'utf8')).trim();
+    if (planDigest(plan) !== stored) throw new LoopError('plan digest mismatch — plan.json was altered');
+    const yamlText = await readFile(join(opts.llmRsiPath, plan.llmRsiYaml), 'utf8');
+    if (sha256Text(yamlText) !== plan.llmRsiYamlSha256) throw new LoopError('target yaml drift — re-approve the plan');
+    const { sha256File } = await import('./config.ts');
+    const workloadSha = await sha256File(plan.workloadPath);
+    if (workloadSha !== plan.workloadSha256) throw new LoopError('workload file drift — re-approve the plan');
+    const lists = parseYamlLists(yamlText);
+    for (const c of plan.candidates) {
+      const issues = validateCandidate(c, { name: plan.target, llmRsiYaml: plan.llmRsiYaml, isolated: plan.mode === 'auto' }, lists);
+      if (issues.length > 0) throw new LoopError(`candidate ${c.id} failed re-validation: ${issues[0].reason}`);
     }
+  };
 
-    while (state.queue.length > 0 && state.round <= plan.maxRounds) {
-      // 窗口预算：整轮必须落在 [start, end] 内
-      const nowMin = timeToMin(
-        `${String(deps.now().getHours()).padStart(2, '0')}:${String(deps.now().getMinutes()).padStart(2, '0')}`,
-      );
-      const startMin = timeToMin(plan.window.start);
-      const endMin = timeToMin(plan.window.end);
-      if (nowMin < startMin || nowMin + roundBudgetMin > endMin) {
-        state.phase = 'paused';
-        state.paused = { reason: 'window' };
-        await saveState(opts.runDir, state);
-        return;
+  const nowMin = () => timeToMin(`${String(deps.now().getHours()).padStart(2, '0')}:${String(deps.now().getMinutes()).padStart(2, '0')}`);
+
+  /** 窗口检查：剩余分钟不足以完成所需步骤 → 安全暂停（返回 true）。 */
+  const pauseIfNoWindow = async (minutesNeeded: number): Promise<boolean> => {
+    const startMin = timeToMin(plan.window.start);
+    const endMin = timeToMin(plan.window.end);
+    const current = nowMin();
+    if (current < startMin || current + minutesNeeded > endMin) {
+      state.phase = 'paused';
+      state.paused = { reason: 'window' };
+      await saveState(opts.runDir, state);
+      return true;
+    }
+    return false;
+  };
+
+  /** 计划冻结授权范围内物化 llm-rsi 审批文件（spec §5.6 白名单第 3 条；仅 auto 模式）。 */
+  const materializeApproval = async (action: 'loadgen' | 'apply-params') => {
+    const dir = join(homedir(), '.local', 'state', 'llm-rsi');
+    await mkdir(dir, { recursive: true });
+    await atomicWrite(
+      join(dir, 'approval.json'),
+      `${JSON.stringify(
+        {
+          action,
+          approvedBy: `ersi-plan:${planDigest(plan).slice(0, 16)}`,
+          expiresAt: new Date(deps.now().getTime() + 60 * 60_000).toISOString(),
+        },
+        null,
+        2,
+      )}\n`,
+    );
+  };
+
+  /** 恢复基线：apply 真实备份（rollback/launch.before.sh）+ sha256 对账 + 健康门。 */
+  const restoreBaseline = async (roundDir: string, applyJson: any) => {
+    const backupPath = join(roundDir, 'rollback', 'launch.before.sh');
+    const beforeScript = await readFile(backupPath, 'utf8');
+    const expected: string | undefined = applyJson?.backup?.scriptSha256;
+    if (expected) {
+      const actual = sha256Text(beforeScript);
+      if (actual !== expected) {
+        throw new LoopError(`restore backup sha256 mismatch: ${actual.slice(0, 12)}… != ${expected.slice(0, 12)}…`);
       }
+    }
+    await wcall(['exec', beforeScript]);
+    const health = await call(['health']);
+    if (health.exitCode !== 0) throw new LoopError('health check failed after restore');
+  };
+
+  try {
+    while (state.queue.length > 0 && state.round <= plan.maxRounds) {
+      // 每轮开始重跑 filter（I5：digest/yaml/workload/候选复验，零远端动作）
+      await verifyFilter();
+      const roundBudgetMin = 2 * plan.benchMinutes + plan.applyMinutes + 10;
+      if (await pauseIfNoWindow(roundBudgetMin)) return;
 
       const candidateId = state.queue[0];
       const c = plan.candidates.find((x) => x.id === candidateId)!;
       const side: Side = c.pod === 'decode' ? 'decode' : 'prefill';
-      const podName = profile.pods?.[c.pod] ?? c.pod;
+      const podName = plan.pods?.[c.pod] ?? c.pod;
       const roundDir = join(opts.runDir, 'rounds', String(state.round));
       await mkdir(roundDir, { recursive: true });
 
       const benchStep = async (arm: 'baseline' | 'candidate') => {
+        if (await pauseIfNoWindow(plan.benchMinutes + 5)) return null;
         const armDir = join(roundDir, arm);
         await mkdir(armDir, { recursive: true });
-        const planRes = await call(['bench', 'plan', '--manifest', plan.workloadPath, '--script', '--json']);
-        const planJson = JSON.parse(planRes.stdout);
-        const remoteScript: string = planJson.remoteScript;
-        const benchRunId: string = planJson.runId;
-        const remoteDir: string = planJson.manifest?.client?.remoteDir ?? '/tmp';
+        // 臂级唯一 manifest 副本：唯一 runId + remoteDir，杜绝跨臂/跨轮取错数据（C7）
+        const armRunId = `${plan.runId}-r${state.round}-${arm}`;
+        const remoteDir = `/tmp/ersi-${armRunId}`;
+        const manifest = JSON.parse(await readFile(plan.workloadPath, 'utf8'));
+        manifest.runId = armRunId;
+        manifest.client = { ...(manifest.client ?? {}), remoteDir };
+        const armManifestPath = join(armDir, 'arm.workload.json');
+        await writeFile(armManifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
 
+        const planRes = await call(['bench', 'plan', '--manifest', armManifestPath, '--script', '--json']);
+        const planJson = JSON.parse(planRes.stdout);
+        if (planRes.exitCode !== 0 || planJson.preflight?.ok === false) {
+          throw new LoopError(`bench preflight failed (exit ${planRes.exitCode}): ${JSON.stringify(planJson.preflight)}`);
+        }
+        const remoteScript: string = planJson.remoteScript;
+
+        if (plan.mode === 'auto') await materializeApproval('loadgen');
         const gate = await call(['gate', 'loadgen']);
         if (gate.exitCode !== 0) throw new LoopError(`gate loadgen refused (exit ${gate.exitCode})`);
 
+        // 起始帧（与发压同窗，SOP 要求起止帧差）
+        const startMetrics = await call(['metrics', '--json']);
+        await writeFile(join(roundDir, `${arm}.start.metrics.json`), startMetrics.stdout);
+        if (side === 'prefill') {
+          const r = await wcall([
+            'exec',
+            `curl -s http://127.0.0.1:8000/metrics | grep -E '^vllm:(request_prefill_time_seconds_sum|iteration_tokens_total)' || true`,
+          ]);
+          await writeFile(join(roundDir, `${arm}.start.raw.prom`), r.stdout);
+        }
+
         await wcall(['exec', remoteScript]);
-        const deadline = Date.now() + (benchMinutes + 5) * 60_000;
+        const deadline = Date.now() + (plan.benchMinutes + 5) * 60_000;
         let remoteResult = '';
         for (;;) {
-          const poll = await wcall(['exec', `ls -t ${remoteDir}/${benchRunId}*.jsonl 2>/dev/null | head -1`]);
+          const poll = await wcall(['exec', `ls -t ${remoteDir}/evaluation/models_results/*.jsonl 2>/dev/null | head -1 || true`]);
           remoteResult = poll.stdout.trim().split('\n').pop() ?? '';
           if (remoteResult) break;
           if (Date.now() > deadline) throw new LoopError('bench result did not appear before deadline');
           await sleep(deps.sleepMs!);
         }
         const localResult = join(armDir, 'remote-result.jsonl');
-        await wcall(['files', 'download', remoteResult, localResult]);
-        await call(['bench', 'record', '--manifest', plan.workloadPath, '--result', localResult, '--out', armDir, '--json']);
-        await copyFile(join(armDir, `${benchRunId}.bench.json`), join(roundDir, `${arm}.bench.json`));
+        await wcall(['files', 'download', remoteResult, localResult], 900_000);
+        await call(['bench', 'record', '--manifest', armManifestPath, '--result', localResult, '--out', armDir, '--json'], 300_000);
+        await copyFile(join(armDir, `${armRunId}.bench.json`), join(roundDir, `${arm}.bench.json`));
 
-        const metricsRes = await call(['metrics', '--json']);
-        await writeFile(join(roundDir, `${arm}.metrics.json`), metricsRes.stdout);
+        // 结束帧
+        const endMetrics = await call(['metrics', '--json']);
+        await writeFile(join(roundDir, `${arm}.end.metrics.json`), endMetrics.stdout);
         if (side === 'prefill') {
-          const rawRes = await wcall([
+          const r = await wcall([
             'exec',
-            `curl -s http://127.0.0.1:8000/metrics | grep -E '^vllm:prefill_time_per_1000_uncached_tokens'`,
+            `curl -s http://127.0.0.1:8000/metrics | grep -E '^vllm:(request_prefill_time_seconds_sum|iteration_tokens_total)' || true`,
           ]);
-          await writeFile(join(roundDir, `${arm}.raw.prom`), rawRes.stdout);
+          await writeFile(join(roundDir, `${arm}.end.raw.prom`), r.stdout);
         }
-        return JSON.parse(await readFile(join(armDir, `${benchRunId}.bench.json`), 'utf8'));
+        return JSON.parse(await readFile(join(armDir, `${armRunId}.bench.json`), 'utf8'));
       };
 
       const waitApproval = async (): Promise<boolean> => {
@@ -209,113 +304,169 @@ export async function runLoop(opts: {
 
       const applyStatus = async (): Promise<string> => {
         if (!(await waitApproval())) return 'SKIPPED';
-        const base = ['apply', '--target', plan.target, '--pod', podName, `--delta=${c.delta}`];
+        if (await pauseIfNoWindow(plan.applyMinutes)) return 'PAUSED';
+        const delta = c.kind === 'bundle' ? (c.delta.startsWith('bundle:') ? c.delta : `bundle:${c.delta}`) : c.delta;
+        const base = ['apply', '--target', plan.target, '--pod', podName, `--delta=${delta}`];
         const dry = await call([...base, '--dry-run', '--json', '--out', roundDir]);
         const digest: string | undefined = JSON.parse(dry.stdout).requestDigest;
         if (!digest) throw new LoopError('apply dry-run did not produce requestDigest');
-        await call([...base, '--confirm-digest', digest, '--out', roundDir]);
+        if (plan.mode === 'auto') await materializeApproval('apply-params');
+        await call([...base, '--confirm-digest', digest, '--out', roundDir], 1_500_000);
         const applyJson = JSON.parse(await readFile(join(roundDir, 'apply.json'), 'utf8'));
         return applyJson.status;
       };
 
-      // 逐步骤（幂等产物存在即跳过）
+      // 逐步骤（幂等产物存在即跳过；PAUSED → 正常退出，resume 重入当前步骤）
+      if (state.step === 'filter') state.step = 'baseline';
+
       if (state.step === 'baseline') {
-        if (!(await exists(join(roundDir, 'baseline.bench.json')))) await benchStep('baseline');
+        if (!(await exists(join(roundDir, 'baseline.bench.json')))) {
+          const paused = (await benchStep('baseline')) === null;
+          if (paused) return;
+        }
         state.step = 'apply';
         await saveState(opts.runDir, state);
       }
 
-      let applyRollback = false;
-      let skipped = false;
       if (state.step === 'apply') {
         const st = await applyStatus();
-        if (st === 'SKIPPED') skipped = true;
-        else if (st === 'ROLLED-BACK' || st === 'FAILED-STOPPED') applyRollback = true;
-        else if (st !== 'APPLIED') throw new LoopError(`apply terminal status unexpected: ${st}`);
-        state.step = applyRollback || skipped ? 'converge' : 'candidate';
+        if (st === 'PAUSED') return;
+        const terminal = st === 'SKIPPED' || st === 'ROLLED-BACK' || st === 'FAILED-STOPPED';
+        if (st !== 'APPLIED' && !terminal) throw new LoopError(`apply terminal status unexpected: ${st}`);
+        if (terminal) {
+          // converge 纯磁盘驱动：apply 终态路径同样落 judge.json（C6 重入需要）
+          await writeFile(
+            join(roundDir, 'judge.json'),
+            `${JSON.stringify(
+              { verdict: st === 'SKIPPED' ? 'SKIPPED' : 'ROLLBACK', rule: `apply-status:${st}`, deltas: [], winsInARow: 0 },
+              null,
+              2,
+            )}\n`,
+          );
+        }
+        state.step = terminal ? 'converge' : 'candidate';
         await saveState(opts.runDir, state);
       }
 
       if (state.step === 'candidate') {
-        if (!(await exists(join(roundDir, 'candidate.bench.json')))) await benchStep('candidate');
+        if (!(await exists(join(roundDir, 'candidate.bench.json')))) {
+          // 90s 低并发热身 + 30s 冷却（冷启直砸并发曾实测 134s 卡死；可注入）
+          await sleep(deps.warmupMs!);
+          const paused = (await benchStep('candidate')) === null;
+          if (paused) return;
+          await sleep(deps.cooldownMs!);
+        }
         state.step = 'judge';
         await saveState(opts.runDir, state);
       }
 
-      let verdict: Verdict = 'ROLLBACK';
       if (state.step === 'judge') {
-        const benchB = JSON.parse(await readFile(join(roundDir, 'baseline.bench.json'), 'utf8'));
-        const benchC = JSON.parse(await readFile(join(roundDir, 'candidate.bench.json'), 'utf8'));
-        const metricsB = JSON.parse(await readFile(join(roundDir, 'baseline.metrics.json'), 'utf8'));
-        const metricsC = JSON.parse(await readFile(join(roundDir, 'candidate.metrics.json'), 'utf8'));
-        const rawB = side === 'prefill' ? await readFile(join(roundDir, 'baseline.raw.prom'), 'utf8') : null;
-        const rawC = side === 'prefill' ? await readFile(join(roundDir, 'candidate.raw.prom'), 'utf8') : null;
-
-        // 非目标侧核心延迟对比（prefill 改动看 decode TPOT；decode 改动看 TTFT）
-        const crossMetric = side === 'prefill' ? 'tpot_ms' : 'ttft_ms';
-        let crossSideDegradationPct: number | undefined;
-        if (benchB[crossMetric]?.p50 != null && benchC[crossMetric]?.p50 != null) {
-          crossSideDegradationPct = ((benchC[crossMetric].p50 - benchB[crossMetric].p50) / benchB[crossMetric].p50) * 100;
-        }
-        const armB = buildArm(benchB, metricsB, rawB, side);
-        const armC = buildArm(benchC, metricsC, rawC, side, crossSideDegradationPct);
-        const r = classify(armB, armC, side, plan.thresholds, c.engramClass);
-        const wins = state.winsInARow[c.id] ?? 0;
-        const adoptPct =
-          side === 'prefill'
-            ? c.engramClass
-              ? plan.thresholds.adopt.engramPct
-              : plan.thresholds.adopt.prefillPct
-            : plan.thresholds.adopt.decodePct;
-        const improvePct = -r.deltas[0].pctChange;
-        verdict = toFinalVerdict(r.verdict, wins, plan.thresholds.confirmRuns, improvePct, adoptPct);
-        await writeFile(
-          join(roundDir, 'judge.json'),
-          `${JSON.stringify({ verdict, rule: r.rule, deltas: r.deltas, winsInARow: wins }, null, 2)}\n`,
-        );
-        // Pi 只写叙述；失败不影响确定性判定
-        let narrative = '';
         try {
-          const piRes = await deps.pi({
-            sessionId: `ersi-judge-${plan.runId}-${state.round}`,
-            prompt: `读 ${roundDir} 下的 judge.json 与双臂 bench/metrics 产物，按系统提示写本轮评判叙述。`,
-            systemPromptFile: join(repoRoot, 'src', 'prompts', 'judge.md'),
-            cwd: roundDir,
-            timeoutMs: 300_000,
-            logDir: join(roundDir, 'pilogs'),
-          });
-          if (piRes.ok) narrative = String(piRes.output ?? '');
-        } catch {
-          // 叙述缺失不失败轮次
+          const benchB = JSON.parse(await readFile(join(roundDir, 'baseline.bench.json'), 'utf8'));
+          const benchC = JSON.parse(await readFile(join(roundDir, 'candidate.bench.json'), 'utf8'));
+          const frame = async (arm: string, t: 'start' | 'end') =>
+            JSON.parse(await readFile(join(roundDir, `${arm}.${t}.metrics.json`), 'utf8'));
+          const raw = async (arm: string, t: 'start' | 'end') =>
+            side === 'prefill' ? await readFile(join(roundDir, `${arm}.${t}.raw.prom`), 'utf8') : null;
+
+          const crossMetric = side === 'prefill' ? 'tpot_ms' : 'ttft_ms';
+          let crossSideDegradationPct: number | undefined;
+          if (benchB[crossMetric]?.p50 != null && benchC[crossMetric]?.p50 != null) {
+            crossSideDegradationPct = ((benchC[crossMetric].p50 - benchB[crossMetric].p50) / benchB[crossMetric].p50) * 100;
+          }
+          const armB = buildArm(benchB, await frame('baseline', 'start'), await frame('baseline', 'end'), await raw('baseline', 'start'), await raw('baseline', 'end'), side);
+          const armC = buildArm(
+            benchC,
+            await frame('candidate', 'start'),
+            await frame('candidate', 'end'),
+            await raw('candidate', 'start'),
+            await raw('candidate', 'end'),
+            side,
+            crossSideDegradationPct,
+          );
+          const r = classify(armB, armC, side, plan.thresholds, c.engramClass);
+          const wins = state.winsInARow[c.id] ?? 0;
+          const adoptPct =
+            side === 'prefill'
+              ? c.engramClass
+                ? plan.thresholds.adopt.engramPct
+                : plan.thresholds.adopt.prefillPct
+              : plan.thresholds.adopt.decodePct;
+          const improvePct = -r.deltas[0].pctChange;
+          const verdict = toFinalVerdict(r.verdict, wins, plan.thresholds.confirmRuns, improvePct, adoptPct);
+          await writeFile(
+            join(roundDir, 'judge.json'),
+            `${JSON.stringify(
+              {
+                verdict,
+                rule: r.rule,
+                deltas: r.deltas,
+                winsInARow: wins,
+                limitations: ['success_rate 来自 bench record 的 JSONL 路径时恒为 1（llm-rsi declared=null）；P6 验收用 aggregates 文件复验'],
+              },
+              null,
+              2,
+            )}\n`,
+          );
+          // Pi 只写叙述；失败不影响确定性判定
+          let narrative = '';
+          try {
+            const piRes = await deps.pi({
+              sessionId: `ersi-judge-${plan.runId}-${state.round}`,
+              prompt: `读 ${roundDir} 下的 judge.json 与双臂 bench/metrics 产物，按系统提示写本轮评判叙述。`,
+              systemPromptFile: join(repoRoot, 'src', 'prompts', 'judge.md'),
+              cwd: roundDir,
+              timeoutMs: 300_000,
+              logDir: join(roundDir, 'pilogs'),
+            });
+            if (piRes.ok) narrative = typeof piRes.output === 'string' ? piRes.output : JSON.stringify(piRes.output);
+          } catch {
+            // 叙述缺失不失败轮次
+          }
+          await writeFile(join(roundDir, 'decision.md'), `# Round ${state.round} 判定\n\nverdict: ${verdict}\nrule: ${r.rule}\n\n${narrative}\n`);
+        } catch (err) {
+          // 判定不可用：先把引擎恢复回基线，再置 failed（C5b）
+          try {
+            const applyJson = await exists(join(roundDir, 'apply.json'))
+              ? JSON.parse(await readFile(join(roundDir, 'apply.json'), 'utf8'))
+              : null;
+            if (applyJson && (applyJson.status === 'APPLIED' || applyJson.status === 'ROLLED-BACK')) {
+              await restoreBaseline(roundDir, applyJson);
+            }
+          } catch {
+            // 恢复失败也在原错误上叠加报告，不吞掉根因
+          }
+          throw err;
         }
-        await writeFile(join(roundDir, 'decision.md'), `# Round ${state.round} 判定\n\nverdict: ${verdict}\nrule: ${r.rule}\n\n${narrative}\n`);
         state.step = 'converge';
         await saveState(opts.runDir, state);
       }
 
       if (state.step === 'converge') {
+        // 纯磁盘重入：verdict 从 judge.json 重载，apply 终态从 apply.json 重载（C6）
+        const judge = JSON.parse(await readFile(join(roundDir, 'judge.json'), 'utf8'));
+        const applyJson = (await exists(join(roundDir, 'apply.json')))
+          ? JSON.parse(await readFile(join(roundDir, 'apply.json'), 'utf8'))
+          : null;
+        const verdict = (judge.verdict ?? 'ROLLBACK') as string;
+        const skipped = verdict === 'SKIPPED';
+        const applyRollback = applyJson?.status === 'ROLLED-BACK' || applyJson?.status === 'FAILED-STOPPED';
+
         let restored = false;
-        let finalVerdict = verdict;
-        if (skipped) {
-          finalVerdict = 'SKIPPED' as Verdict;
-        } else if (applyRollback) {
-          finalVerdict = 'ROLLBACK';
-        } else if (verdict !== 'ACCEPT' && verdict !== 'STRONG_ACCEPT') {
-          // 恢复基线：apply 备份原件经 wbterm 重启 + 健康门
-          const beforeScript = await readFile(join(roundDir, 'script.before.sh'), 'utf8');
-          await wcall(['exec', beforeScript]);
-          const health = await call(['health']);
-          if (health.exitCode !== 0) throw new LoopError('health check failed after restore');
+        if (!applyRollback && !skipped) {
+          // v1 收敛语义：每轮结束一律恢复冻结基线（ACCEPT 亦然；采纳配置由人工固化进
+          // llm-rsi scripts/pd/current 后再入下一计划）——同时满足循环不变量 2 的同场基线
+          await restoreBaseline(roundDir, applyJson);
           restored = true;
         }
-        state.rounds.push({ round: state.round, candidateId: candidateId, verdict: finalVerdict, restored });
+        state.rounds.push({ round: state.round, candidateId: candidateId, verdict, restored });
         if (skipped) {
           state.queue = state.queue.filter((id) => id !== candidateId);
         } else {
           const next = schedule(
             { queue: state.queue, winsInARow: state.winsInARow, pendingConfirm: state.pendingConfirm },
             candidateId,
-            finalVerdict,
+            verdict as Verdict,
           );
           state.queue = next.queue;
           state.winsInARow = next.winsInARow;

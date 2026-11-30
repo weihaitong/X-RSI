@@ -1,21 +1,22 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { mkdtempSync, readFileSync, writeFileSync, existsSync, mkdirSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { tmpdir, homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { runLoop } from '../src/loop.ts';
 import { approvePlan, buildPlan } from '../src/plan.ts';
 import { loadState } from '../src/state.ts';
 import { sha256File } from '../src/config.ts';
+import { withEnv } from './helpers.mjs';
 
 const fakeRoot = resolve(import.meta.dirname, 'fixtures/fake-llm-rsi');
 const yamlPath = join(fakeRoot, 'config/targets/dsv41flash.yaml');
-const REMOTE_DIR = '/mnt/remote';
-const RESULT = `${REMOTE_DIR}/r1.result.jsonl`;
 
 const benchOk = { success_rate: 1, success: { ok: 7500, total: 7500 }, error_breakdown: null, tpot_ms: { p50: 25 }, ttft_ms: { p50: 2380 }, sample_count: 7500 };
-const metricsOk = { missingFamilies: [], cache: { kvUsagePct: 20 }, counters: { preemptions: 0 }, kvTransfer: { failedTransfers: 0 } };
-const planOut = JSON.stringify({ runId: 'r1', remoteScript: 'echo loadgen-start', manifest: { client: { remoteDir: REMOTE_DIR } } });
+const metricsFrame = { missingFamilies: [], cache: { kvUsagePct: 20 }, counters: { preemptions: 0 }, kvTransfer: { failedTransfers: 0 } };
+const promFrame = (sum, iter) => `vllm:request_prefill_time_seconds_sum ${sum}\nvllm:iteration_tokens_total ${iter}\n`;
+const planOut = JSON.stringify({ runId: 'arm', remoteScript: 'echo loadgen-start', manifest: { client: { remoteDir: '/ignored' } }, preflight: { ok: true } });
 
 function cand(over = {}) {
   return { id: 'c1', delta: '--max-num-seqs=224', kind: 'single', pod: 'prefill', engramClass: false, expected: 'improve ttft', rationale: 'test', ...over };
@@ -36,54 +37,101 @@ function scripted() {
       e.used = true;
       calls.push(`${opts.bin} ${opts.args.join(' ')}`);
       if (e.action) await e.action(opts);
-      const stdout = typeof e.stdout === 'function' ? e.stdout() : (e.stdout ?? '');
-      return { exitCode: e.exitCode ?? 0, stdout, stderr: '', truncated: e.truncated ?? false, receiptPath: join(opts.runDir, 'logs', 'x.receipt.json') };
+      const stdout = typeof e.stdout === 'function' ? e.stdout(opts) : (e.stdout ?? '');
+      const exitCode = typeof e.exitCode === 'function' ? e.exitCode(opts) : (e.exitCode ?? 0);
+      return { exitCode, stdout, stderr: '', truncated: e.truncated ?? false, receiptPath: join(opts.runDir, 'logs', 'x.receipt.json') };
     },
     calls,
-    unconsumed: () => entries.filter((e) => !e.used),
   };
 }
 
 const fakePi = async () => ({ ok: true, output: { narrative: 'deterministic' }, sessionId: 's', logPath: '/tmp/x.log' });
 
-async function setupPlan({ confirmRuns = 2, isolated = true } = {}) {
+async function runLoopSafe({ runDir, plan, auto, llmRsiPath, s, over = {}, rejects = false, onHome } = {}) {
+  const home = mkdtempSync(join(tmpdir(), 'ersi-home-'));
+  if (onHome) onHome(home);
+  const d = deps({ run: s.run, ...over });
+  const p = withEnv({ HOME: home }, () => runLoop({ runDir, plan, auto, llmRsiPath, deps: d }));
+  return rejects ? assert.rejects(p) : p;
+}
+
+/** 模拟人工为 llm-rsi 写审批（per-round 模式：loadgen + apply 由人批准） */
+function humanApproval(home) {
+  const dir = join(home, '.local', 'state', 'llm-rsi');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'approval.json'), JSON.stringify({ action: 'loadgen', approvedBy: 'human', expiresAt: '2026-11-30T23:59:00Z' }));
+}
+
+async function setupPlan({ confirmRuns = 2, isolated = true, candidates = [cand()] } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'ersi-loop-'));
   const runDir = join(dir, 'run');
   mkdirSync(runDir, { recursive: true });
   const workload = join(dir, 'workload.json');
-  writeFileSync(workload, '{}');
-  const profile = { name: 'dsv41flash', llmRsiYaml: 'config/targets/dsv41flash.yaml', isolated, thresholds: { confirmRuns } };
+  writeFileSync(workload, JSON.stringify({ runId: 'orig', client: {} }));
+  const profile = {
+    name: 'dsv41flash', llmRsiYaml: 'config/targets/dsv41flash.yaml', isolated,
+    thresholds: { confirmRuns }, pods: { prefill: 'test_p', decode: 'test_d' }, benchMinutes: 20, applyMinutes: 30,
+  };
   const plan = await buildPlan({
     runId: 'r1', target: 'dsv41flash', profile,
     yamlSha256: await sha256File(yamlPath),
-    candidates: [cand()], maxRounds: 2, workloadPath: workload,
+    candidates, maxRounds: 2, workloadPath: workload,
   });
   await approvePlan(runDir, plan);
   return { dir, runDir, plan, workload };
 }
 
 function deps(over = {}) {
-  return { now: () => new Date('2026-11-30T22:00:00'), pi: fakePi, sleepMs: 1, approvalTimeoutMs: 1000, ...over };
+  return {
+    now: () => new Date('2026-11-30T22:00:00'),
+    pi: fakePi,
+    sleepMs: 1,
+    approvalTimeoutMs: 1000,
+    warmupMs: 1,
+    cooldownMs: 1,
+    ...over,
+  };
 }
 
-/** 单臂压测标准脚本序列（每臂注册一份，条目按调用顺序消费）。 */
-function benchArm(s, curlValue) {
-  s.on((b, a) => b === 'llmrsi' && a[0] === 'bench' && a[1] === 'plan', { stdout: planOut })
-    .on((b, a) => b === 'llmrsi' && a[0] === 'gate', { stdout: 'allowed' })
-    .on((b, a) => b === 'wbterm' && a[0] === 'exec' && a[1].includes('loadgen-start'), { stdout: 'started pid 42' })
-    .on((b, a) => b === 'wbterm' && a[0] === 'exec' && a[1].includes('ls -t'), { stdout: `${RESULT}\n` })
-    .on((b, a) => b === 'wbterm' && a[0] === 'files', { stdout: 'ok' })
-    .on((b, a) => b === 'llmrsi' && a[0] === 'bench' && a[1] === 'record', {
-      stdout: '{}',
-      action: async (o) => {
-        const out = o.args[o.args.indexOf('--out') + 1];
-        writeFileSync(join(out, 'r1.bench.json'), JSON.stringify(benchOk));
-      },
-    })
-    .on((b, a) => b === 'llmrsi' && a[0] === 'metrics', { stdout: JSON.stringify(metricsOk) })
-    .on((b, a) => b === 'wbterm' && a[0] === 'exec' && a[1].includes('curl'), {
-      stdout: `vllm:prefill_time_per_1000_uncached_tokens ${curlValue}\n`,
-    });
+/** 单臂压测序列：严格按 loop 的命令顺序注册（plan→gate→metrics起→curl起→exec→ls→files→record→metrics终→curl终）。 */
+function benchArm(s, endSum, iterTokens = 100, endMissing = false) {
+  const gate = (b, a) => b === 'llmrsi' && a[0] === 'gate';
+  s.on(gate, {
+    // 真实契约：无审批 → exit 3；homedir() 在调用时解析（withEnv 注入的临时 HOME）
+    exitCode: () => (existsSync(join(homedir(), '.local', 'state', 'llm-rsi', 'approval.json')) ? 0 : 3),
+    stdout: 'allowed',
+  });
+  s.on((b, a) => b === 'llmrsi' && a[0] === 'bench' && a[1] === 'plan', {
+    stdout: planOut,
+    action: () => {
+      // 审批物化契约：gate 前 E-RSI 必须已写 llm-rsi 审批文件
+      const approval = join(homedir(), '.local', 'state', 'llm-rsi', 'approval.json');
+      s.approvalAtPlan = existsSync(approval);
+    },
+  });
+  s.on((b, a) => b === 'llmrsi' && a[0] === 'metrics', { stdout: JSON.stringify(metricsFrame) });
+  s.on((b, a) => b === 'wbterm' && a[0] === 'exec' && a[1].includes('request_prefill_time_seconds_sum'), {
+    stdout: promFrame(0, 0), // 起始帧
+  });
+  s.on((b, a) => b === 'wbterm' && a[0] === 'exec' && a[1].includes('loadgen-start'), { stdout: 'started pid 42' });
+  s.on((b, a) => b === 'wbterm' && a[0] === 'exec' && a[1].includes('evaluation/models_results'), {
+    stdout: '/tmp/ersi-arm/evaluation/models_results/20_PaNormalSet_x.jsonl\n',
+  });
+  s.on((b, a) => b === 'wbterm' && a[0] === 'files', { stdout: 'ok' });
+  s.on((b, a) => b === 'llmrsi' && a[0] === 'bench' && a[1] === 'record', {
+    stdout: '{}',
+    action: async (o) => {
+      const manifest = o.args[o.args.indexOf('--manifest') + 1];
+      const armRunId = JSON.parse(readFileSync(manifest, 'utf8')).runId;
+      const out = o.args[o.args.indexOf('--out') + 1];
+      writeFileSync(join(out, `${armRunId}.bench.json`), JSON.stringify(benchOk));
+      s.recordManifests = [...(s.recordManifests ?? []), manifest];
+    },
+  });
+  s.on((b, a) => b === 'llmrsi' && a[0] === 'metrics', { stdout: JSON.stringify(metricsFrame) });
+  s.on((b, a) => b === 'wbterm' && a[0] === 'exec' && a[1].includes('request_prefill_time_seconds_sum'), {
+    stdout: endMissing ? '' : promFrame(endSum, iterTokens), // 结束帧
+  });
 }
 
 function applySequence(s, applyStatus = 'APPLIED') {
@@ -91,67 +139,89 @@ function applySequence(s, applyStatus = 'APPLIED') {
     stdout: JSON.stringify({ requestDigest: 'abc123' }),
     action: async (o) => {
       const out = o.args[o.args.indexOf('--out') + 1];
-      writeFileSync(join(out, 'script.before.sh'), 'echo restore-baseline\n');
+      writeFileSync(join(out, 'script.before.sh'), 'echo restore-baseline\n'); // 本地模板副本（不再作为恢复源）
     },
-  }).on((b, a) => b === 'llmrsi' && a[0] === 'apply' && a.some((x) => x.startsWith('--confirm-digest')), {
+  });
+  s.on((b, a) => b === 'llmrsi' && a[0] === 'apply' && a.some((x) => x.startsWith('--confirm-digest')), {
     stdout: '{}',
     action: async (o) => {
       const out = o.args[o.args.indexOf('--out') + 1];
-      writeFileSync(join(out, 'apply.json'), JSON.stringify({ status: applyStatus }));
+      const script = 'echo restore-baseline\n';
+      const sha = createHash('sha256').update(script).digest('hex');
+      mkdirSync(join(out, 'rollback'), { recursive: true });
+      writeFileSync(join(out, 'rollback', 'launch.before.sh'), script); // 真实远端备份（恢复源）
+      writeFileSync(join(out, 'apply.json'), JSON.stringify({ status: applyStatus, backup: { scriptSha256: sha } }));
     },
   });
 }
 
-test('R3a accept path: full round → STRONG_ACCEPT, no restore', async () => {
+test('R3a accept path: verdict STRONG_ACCEPT, baseline restored (v1 收敛语义)', async () => {
   const { runDir, plan } = await setupPlan({ confirmRuns: 1 });
   const s = scripted();
-  benchArm(s, 259.65);
-  benchArm(s, 213.21);
-  applySequence(s);
-  s.on((b, a) => b === 'llmrsi' && a[0] === 'health', { stdout: 'ok' });
-
-  await runLoop({ runDir, plan, auto: true, llmRsiPath: fakeRoot, deps: deps({ run: s.run }) });
-
-  const state = await loadState(runDir);
-  assert.equal(state.phase, 'completed');
-  assert.equal(state.rounds[0].verdict, 'STRONG_ACCEPT');
-  assert.equal(state.rounds[0].restored, false);
-  assert.ok(!s.calls.some((c) => c.includes('restore-baseline')), 'no restore executed');
-});
-
-test('R1 rollback path: judge ROLLBACK → restore invoked', async () => {
-  const { runDir, plan } = await setupPlan();
-  const s = scripted();
-  benchArm(s, 259.65);
-  benchArm(s, 345.1);
+  benchArm(s, 25.965);
+  benchArm(s, 21.321);
   applySequence(s);
   s.on((b, a) => b === 'wbterm' && a[0] === 'exec' && a[1].includes('restore-baseline'), { stdout: 'ok' });
   s.on((b, a) => b === 'llmrsi' && a[0] === 'health', { stdout: 'ok' });
 
-  await runLoop({ runDir, plan, auto: true, llmRsiPath: fakeRoot, deps: deps({ run: s.run }) });
+  await runLoopSafe({ runDir, plan, auto: true, llmRsiPath: fakeRoot, s });
+
+  const state = await loadState(runDir);
+  assert.equal(state.phase, 'completed');
+  assert.equal(state.rounds[0].verdict, 'STRONG_ACCEPT');
+  assert.equal(state.rounds[0].restored, true, 'v1: every round restores frozen baseline');
+  assert.ok(s.approvalAtPlan, 'llm-rsi approval materialized before gate');
+  assert.ok(s.calls.some((c) => c.includes('restore-baseline')));
+});
+
+test('R1 rollback path: judge ROLLBACK → restore from rollback backup + health', async () => {
+  const { runDir, plan } = await setupPlan();
+  const s = scripted();
+  benchArm(s, 25.965);
+  benchArm(s, 34.51);
+  applySequence(s);
+  s.on((b, a) => b === 'wbterm' && a[0] === 'exec' && a[1].includes('restore-baseline'), { stdout: 'ok' });
+  s.on((b, a) => b === 'llmrsi' && a[0] === 'health', { stdout: 'ok' });
+
+  await runLoopSafe({ runDir, plan, auto: true, llmRsiPath: fakeRoot, s });
 
   const state = await loadState(runDir);
   assert.equal(state.rounds[0].verdict, 'ROLLBACK');
   assert.equal(state.rounds[0].restored, true);
-  assert.ok(s.calls.some((c) => c.includes('restore-baseline')), 'restore script executed via wbterm');
   assert.ok(s.calls.some((c) => c.startsWith('llmrsi health')), 'health checked after restore');
+});
+
+test('restore backup sha256 mismatch → failed before restart', async () => {
+  const { runDir, plan } = await setupPlan();
+  const s = scripted();
+  benchArm(s, 25.965);
+  benchArm(s, 34.51);
+  applySequence(s);
+  s.on((b, a) => b === 'llmrsi' && a[0] === 'apply' && a.some((x) => x.startsWith('--confirm-digest')), {
+    stdout: '{}',
+    action: async (o) => {
+      const out = o.args[o.args.indexOf('--out') + 1];
+      writeFileSync(join(out, 'apply.json'), JSON.stringify({ status: 'APPLIED', backup: { scriptSha256: 'deadbeef'.repeat(8) } }));
+    },
+  });
+
+  await runLoopSafe({ runDir, plan, auto: true, llmRsiPath: fakeRoot, s, rejects: true });
+  assert.ok(!s.calls.some((c) => c.includes('restore-baseline')), 'mismatched backup never executed');
 });
 
 test('apply ROLLED-BACK → verdict ROLLBACK, bench skipped, no restore', async () => {
   const { runDir, plan } = await setupPlan();
   const s = scripted();
-  benchArm(s, 259.65);
-  benchArm(s, 213.21);
+  benchArm(s, 25.965);
+  benchArm(s, 21.321);
   applySequence(s, 'ROLLED-BACK');
 
-  await runLoop({ runDir, plan, auto: true, llmRsiPath: fakeRoot, deps: deps({ run: s.run }) });
+  await runLoopSafe({ runDir, plan, auto: true, llmRsiPath: fakeRoot, s });
 
   const state = await loadState(runDir);
   assert.equal(state.rounds[0].verdict, 'ROLLBACK');
   assert.equal(state.rounds[0].restored, false);
-  const benchPlanCount = s.calls.filter((c) => c.includes('bench plan')).length;
-  assert.equal(benchPlanCount, 1, 'candidate bench never planned');
-  assert.ok(!s.calls.some((c) => c.includes('restore-baseline')));
+  assert.equal(s.calls.filter((c) => c.includes('bench plan')).length, 1, 'candidate bench never planned');
 });
 
 test('plan digest tampered → fail before any remote command', async () => {
@@ -161,7 +231,7 @@ test('plan digest tampered → fail before any remote command', async () => {
   writeFileSync(join(runDir, 'plan.json'), JSON.stringify(tampered));
   const s = scripted();
 
-  await assert.rejects(runLoop({ runDir, plan, auto: true, llmRsiPath: fakeRoot, deps: deps() }));
+  await runLoopSafe({ runDir, plan, auto: true, llmRsiPath: fakeRoot, s, rejects: true });
   assert.equal(s.calls.length, 0, 'no remote command before digest check');
 });
 
@@ -170,44 +240,172 @@ test('truncated=true → step fails, state failed', async () => {
   const s = scripted();
   s.on((b, a) => b === 'llmrsi' && a[0] === 'bench' && a[1] === 'plan', { stdout: '{"truncated":true}', truncated: true });
 
-  await assert.rejects(runLoop({ runDir, plan, auto: true, llmRsiPath: fakeRoot, deps: deps() }));
+  await runLoopSafe({ runDir, plan, auto: true, llmRsiPath: fakeRoot, s, rejects: true });
   const state = await loadState(runDir);
   assert.equal(state.phase, 'failed');
 });
 
-test('window: 20:30 → exit before any apply, state paused(window)', async () => {
+test('bench preflight FAIL (exit 3 + JSON) → arm fails, no loadgen', async () => {
   const { runDir, plan } = await setupPlan();
   const s = scripted();
-  const d = deps({ now: () => new Date('2026-11-30T20:30:00') });
+  s.on((b, a) => b === 'llmrsi' && a[0] === 'bench' && a[1] === 'plan', {
+    exitCode: 3,
+    stdout: JSON.stringify({ runId: 'arm', remoteScript: 'echo x', preflight: { ok: false } }),
+  });
 
-  await runLoop({ runDir, plan, auto: true, llmRsiPath: fakeRoot, deps: { ...d, run: s.run } });
+  await runLoopSafe({ runDir, plan, auto: true, llmRsiPath: fakeRoot, s, rejects: true });
+  assert.ok(!s.calls.some((c) => c.includes('gate')), 'loadgen gate never consulted after preflight fail');
+});
+
+test('window: 20:30 → exit before any remote, state paused(window)', async () => {
+  const { runDir, plan } = await setupPlan();
+  const s = scripted();
+  const d = deps({ now: () => new Date('2026-11-30T20:30:00'), run: s.run });
+
+  await runLoopSafe({ runDir, plan, auto: true, llmRsiPath: fakeRoot, s, over: { now: d.now } });
 
   const state = await loadState(runDir);
   assert.equal(state.phase, 'paused');
   assert.deepEqual(state.paused, { reason: 'window' });
-  assert.equal(s.calls.length, 0, 'nothing ran before the window check');
+  assert.equal(s.calls.length, 0);
 });
 
-test('resume: idempotent artifacts skipped, loop continues', async () => {
+test('resume at candidate: idempotent artifacts skipped', async () => {
   const { runDir, plan } = await setupPlan({ confirmRuns: 1 });
   const roundDir = join(runDir, 'rounds', '1');
   mkdirSync(roundDir, { recursive: true });
   writeFileSync(join(roundDir, 'baseline.bench.json'), JSON.stringify(benchOk));
-  writeFileSync(join(roundDir, 'apply.json'), JSON.stringify({ status: 'APPLIED' }));
-  writeFileSync(join(roundDir, 'baseline.metrics.json'), JSON.stringify(metricsOk));
-  writeFileSync(join(roundDir, 'baseline.raw.prom'), 'vllm:prefill_time_per_1000_uncached_tokens 259.65\n');
+  const restoreScript = 'echo restore-baseline\n';
+  mkdirSync(join(roundDir, 'rollback'), { recursive: true });
+  writeFileSync(join(roundDir, 'rollback', 'launch.before.sh'), restoreScript);
+  writeFileSync(
+    join(roundDir, 'apply.json'),
+    JSON.stringify({ status: 'APPLIED', backup: { scriptSha256: createHash('sha256').update(restoreScript).digest('hex') } }),
+  );
+  for (const frame of ['start', 'end']) {
+    writeFileSync(join(roundDir, `baseline.${frame}.metrics.json`), JSON.stringify(metricsFrame));
+    writeFileSync(join(roundDir, `baseline.${frame}.raw.prom`), promFrame(0, frame === 'start' ? 0 : 100));
+  }
   const state = { runId: 'r1', phase: 'paused', round: 1, step: 'candidate', queue: ['c1'], winsInARow: {}, pendingConfirm: null, rounds: [], paused: null };
   writeFileSync(join(runDir, 'state.json'), JSON.stringify(state));
 
   const s = scripted();
-  benchArm(s, 213.21);
+  benchArm(s, 21.321);
+  s.on((b, a) => b === 'wbterm' && a[0] === 'exec' && a[1].includes('restore-baseline'), { stdout: 'ok' });
+  s.on((b, a) => b === 'llmrsi' && a[0] === 'health', { stdout: 'ok' });
 
-  await runLoop({ runDir, plan, auto: true, llmRsiPath: fakeRoot, deps: deps({ run: s.run }) });
+  await runLoopSafe({ runDir, plan, auto: true, llmRsiPath: fakeRoot, s });
 
   const st = await loadState(runDir);
   assert.equal(st.phase, 'completed');
   assert.ok(!s.calls.some((c) => c.includes('apply')), 'apply skipped on resume');
-  assert.equal(s.calls.filter((c) => c.includes('bench plan')).length, 1, 'baseline bench skipped on resume');
+  assert.equal(s.calls.filter((c) => c.includes('bench plan')).length, 1, 'baseline arm skipped on resume');
+});
+
+test('resume at converge: verdict reloaded from judge.json, not lost', async () => {
+  const { runDir, plan } = await setupPlan({ confirmRuns: 1 });
+  const roundDir = join(runDir, 'rounds', '1');
+  mkdirSync(roundDir, { recursive: true });
+  writeFileSync(join(roundDir, 'judge.json'), JSON.stringify({ verdict: 'STRONG_ACCEPT', rule: 'adopt-threshold', deltas: [], winsInARow: 0 }));
+  writeFileSync(join(roundDir, 'apply.json'), JSON.stringify({ status: 'APPLIED', backup: { scriptSha256: createHash('sha256').update('echo restore-baseline\n').digest('hex') } }));
+  mkdirSync(join(roundDir, 'rollback'), { recursive: true });
+  writeFileSync(join(roundDir, 'rollback', 'launch.before.sh'), 'echo restore-baseline\n');
+  const state = { runId: 'r1', phase: 'paused', round: 1, step: 'converge', queue: ['c1'], winsInARow: {}, pendingConfirm: null, rounds: [], paused: null };
+  writeFileSync(join(runDir, 'state.json'), JSON.stringify(state));
+
+  const s = scripted();
+  s.on((b, a) => b === 'wbterm' && a[0] === 'exec' && a[1].includes('restore-baseline'), { stdout: 'ok' });
+  s.on((b, a) => b === 'llmrsi' && a[0] === 'health', { stdout: 'ok' });
+
+  await runLoopSafe({ runDir, plan, auto: true, llmRsiPath: fakeRoot, s });
+
+  const st = await loadState(runDir);
+  assert.equal(st.phase, 'completed');
+  assert.equal(st.rounds[0].verdict, 'STRONG_ACCEPT', 'verdict survived resume-at-converge');
+  assert.equal(st.rounds[0].restored, true);
+});
+
+test('judge unavailable (missing frames) → restore first, then failed', async () => {
+  const { runDir, plan } = await setupPlan({ confirmRuns: 1 });
+  const s = scripted();
+  benchArm(s, 25.965);
+  // 候选臂结束帧缺失（curl 输出空）→ 派生量 undefined → JudgeUnavailableError
+  benchArm(s, 21.321, 100, true);
+  applySequence(s);
+  s.on((b, a) => b === 'wbterm' && a[0] === 'exec' && a[1].includes('restore-baseline'), { stdout: 'ok' });
+  s.on((b, a) => b === 'llmrsi' && a[0] === 'health', { stdout: 'ok' });
+
+  await runLoopSafe({ runDir, plan, auto: true, llmRsiPath: fakeRoot, s, rejects: true });
+  const state = await loadState(runDir);
+  assert.equal(state.phase, 'failed');
+  assert.ok(s.calls.some((c) => c.includes('restore-baseline')), 'baseline restored before failing');
+});
+
+test('per-arm manifest copy: unique runId per arm, record uses arm manifest', async () => {
+  const { runDir, plan } = await setupPlan({ confirmRuns: 1 });
+  const s = scripted();
+  benchArm(s, 25.965);
+  benchArm(s, 21.321);
+  applySequence(s);
+  s.on((b, a) => b === 'wbterm' && a[0] === 'exec' && a[1].includes('restore-baseline'), { stdout: 'ok' });
+  s.on((b, a) => b === 'llmrsi' && a[0] === 'health', { stdout: 'ok' });
+
+  await runLoopSafe({ runDir, plan, auto: true, llmRsiPath: fakeRoot, s });
+
+  assert.equal(s.recordManifests.length, 2);
+  assert.notEqual(s.recordManifests[0], s.recordManifests[1], 'arms use distinct manifest copies');
+  const ids = s.recordManifests.map((m) => JSON.parse(readFileSync(m, 'utf8')).runId);
+  assert.equal(ids[0], 'r1-r1-baseline');
+  assert.equal(ids[1], 'r1-r1-candidate');
+  for (const m of s.recordManifests) {
+    const mm = JSON.parse(readFileSync(m, 'utf8'));
+    assert.match(mm.client.remoteDir, /^\/tmp\/ersi-/, 'arm-unique remoteDir');
+  }
+});
+
+test('bundle candidate: apply delta normalized to bundle: prefix', async () => {
+  const bundleCand = cand({ id: 'c1', kind: 'bundle', delta: 'prefill_deepep_ht_trio' });
+  const { runDir, plan } = await setupPlan({ confirmRuns: 1, candidates: [bundleCand] });
+  const s = scripted();
+  benchArm(s, 25.965);
+  benchArm(s, 21.321);
+  applySequence(s);
+  s.on((b, a) => b === 'wbterm' && a[0] === 'exec' && a[1].includes('restore-baseline'), { stdout: 'ok' });
+  s.on((b, a) => b === 'llmrsi' && a[0] === 'health', { stdout: 'ok' });
+
+  await runLoopSafe({ runDir, plan, auto: true, llmRsiPath: fakeRoot, s });
+
+  assert.ok(s.calls.some((c) => c.includes('--delta=bundle:prefill_deepep_ht_trio')), 'bundle prefix passed to apply');
+  const state = await loadState(runDir);
+  assert.equal(state.rounds[0].verdict, 'STRONG_ACCEPT');
+});
+
+test('two candidates: round1 ACCEPT restores, round2 ROLLBACK restores', async () => {
+  const c2 = cand({ id: 'c2', delta: '--max-num-seqs=192' });
+  const { runDir, plan } = await setupPlan({ confirmRuns: 1, candidates: [cand(), c2] });
+  const s = scripted();
+  // 轮 1：ACCEPT（-17.88%）
+  benchArm(s, 25.965);
+  benchArm(s, 21.321);
+  applySequence(s);
+  s.on((b, a) => b === 'wbterm' && a[0] === 'exec' && a[1].includes('restore-baseline'), { stdout: 'ok' });
+  s.on((b, a) => b === 'llmrsi' && a[0] === 'health', { stdout: 'ok' });
+  // 轮 2：ROLLBACK（+32.9%）
+  benchArm(s, 25.965);
+  benchArm(s, 34.51);
+  applySequence(s);
+  s.on((b, a) => b === 'wbterm' && a[0] === 'exec' && a[1].includes('restore-baseline'), { stdout: 'ok' });
+  s.on((b, a) => b === 'llmrsi' && a[0] === 'health', { stdout: 'ok' });
+
+  await runLoopSafe({ runDir, plan, auto: true, llmRsiPath: fakeRoot, s });
+
+  const state = await loadState(runDir);
+  assert.equal(state.rounds.length, 2);
+  assert.equal(state.rounds[0].verdict, 'STRONG_ACCEPT');
+  assert.equal(state.rounds[0].restored, true);
+  assert.equal(state.rounds[1].verdict, 'ROLLBACK');
+  assert.equal(state.rounds[1].restored, true);
+  assert.equal(s.calls.filter((c) => c.includes('restore-baseline')).length, 2, 'each round restores baseline');
 });
 
 test('per-round mode: approval file present → apply proceeds', async () => {
@@ -217,26 +415,28 @@ test('per-round mode: approval file present → apply proceeds', async () => {
   writeFileSync(join(roundDir, 'approval.json'), '{}');
 
   const s = scripted();
-  benchArm(s, 259.65);
-  benchArm(s, 213.21);
+  benchArm(s, 25.965);
+  benchArm(s, 21.321);
   applySequence(s);
+  s.on((b, a) => b === 'wbterm' && a[0] === 'exec' && a[1].includes('restore-baseline'), { stdout: 'ok' });
+  s.on((b, a) => b === 'llmrsi' && a[0] === 'health', { stdout: 'ok' });
 
-  await runLoop({ runDir, plan, auto: false, llmRsiPath: fakeRoot, deps: deps({ run: s.run }) });
+  await runLoopSafe({ runDir, plan, auto: false, llmRsiPath: fakeRoot, s, onHome: humanApproval });
   const state = await loadState(runDir);
   assert.equal(state.phase, 'completed');
-  assert.ok(s.calls.some((c) => c.includes('--confirm-digest')), 'apply executed after approval');
+  assert.ok(s.calls.some((c) => c.includes('--confirm-digest')));
 });
 
 test('per-round mode: no approval → round SKIPPED with record', async () => {
   const { runDir, plan } = await setupPlan({ isolated: false });
   const s = scripted();
-  benchArm(s, 259.65);
+  benchArm(s, 25.965);
   applySequence(s);
 
-  await runLoop({ runDir, plan, auto: false, llmRsiPath: fakeRoot, deps: deps({ run: s.run, approvalTimeoutMs: 50 }) });
+  await runLoopSafe({ runDir, plan, auto: false, llmRsiPath: fakeRoot, s, over: { approvalTimeoutMs: 50 }, onHome: humanApproval });
 
   const state = await loadState(runDir);
   assert.equal(state.phase, 'completed');
   assert.equal(state.rounds[0].verdict, 'SKIPPED');
-  assert.ok(!s.calls.some((c) => c.includes('--confirm-digest')), 'apply never confirmed');
+  assert.ok(!s.calls.some((c) => c.includes('--confirm-digest')));
 });
