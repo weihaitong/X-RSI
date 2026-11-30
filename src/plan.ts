@@ -19,7 +19,12 @@ export type Candidate = {
 export type Plan = {
   runId: string;
   target: string;
+  /** 运行时生效的档案字段全部冻结进 Plan（进 digest）：approve 后改档案不改变已批准的执行面 */
+  llmRsiYaml: string;
   llmRsiYamlSha256: string;
+  pods?: { prefill?: string; decode?: string };
+  benchMinutes: number;
+  applyMinutes: number;
   candidates: Candidate[];
   maxRounds: number;
   workloadPath: string;
@@ -76,7 +81,9 @@ export function validateCandidate(c: Candidate, _profile: TargetProfile, lists: 
   const issue = (reason: string, kind: ValidationIssue['kind']): ValidationIssue[] => [{ candidateId: c.id, reason, kind }];
 
   if (c.kind === 'bundle') {
-    if (!lists.bundles.includes(c.delta)) return issue(`bundle not registered: ${c.delta}`, 'unknown_bundle');
+    // llmrsi apply 的 parseDelta 要求 `bundle:` 前缀；E-RSI 校验时两种写法都接受，执行时统一补前缀
+    const name = c.delta.replace(/^bundle:/, '');
+    if (!lists.bundles.includes(name)) return issue(`bundle not registered: ${c.delta}`, 'unknown_bundle');
     return [];
   }
 
@@ -120,7 +127,11 @@ export async function buildPlan(input: {
   return {
     runId: input.runId,
     target: input.target,
+    llmRsiYaml: input.profile.llmRsiYaml,
     llmRsiYamlSha256: input.yamlSha256,
+    pods: input.profile.pods,
+    benchMinutes: input.profile.benchMinutes ?? 20,
+    applyMinutes: input.profile.applyMinutes ?? 30,
     candidates: input.candidates,
     maxRounds: input.maxRounds,
     workloadPath: input.workloadPath,
@@ -139,7 +150,7 @@ function canonicalJSON(value: unknown): string {
       .map((k) => `${JSON.stringify(k)}:${canonicalJSON((value as Record<string, unknown>)[k])}`)
       .join(',')}}`;
   }
-  return JSON.stringify(value);
+  return value === undefined ? 'null' : JSON.stringify(value);
 }
 
 /** sha256（plan 内容 + llm-rsi 靶机 yaml 哈希 + workload 哈希）。 */

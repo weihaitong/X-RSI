@@ -24,6 +24,8 @@ export type TargetProfile = {
   pods?: { prefill?: string; decode?: string };
   /** 每臂压测窗口分钟数（窗口预算用），默认 20 */
   benchMinutes?: number;
+  /** apply 状态机最坏耗时分钟数（窗口预算用，≥18min health 超时），默认 30 */
+  applyMinutes?: number;
 };
 
 const repoRoot = resolve(dirname(import.meta.dirname));

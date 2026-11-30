@@ -70,6 +70,15 @@ test('registered bundle allowed', () => {
   assert.deepEqual(validateCandidate(cand({ kind: 'bundle', delta: 'prefill_deepep_ht_trio' }), profile, lists), []);
 });
 
+test('registered bundle allowed with bundle: prefix', () => {
+  assert.deepEqual(validateCandidate(cand({ kind: 'bundle', delta: 'bundle:prefill_deepep_ht_trio' }), profile, lists), []);
+});
+
+test('unknown bundle with prefix rejected', () => {
+  const issues = validateCandidate(cand({ kind: 'bundle', delta: 'bundle:nonexistent-bundle' }), profile, lists);
+  assert.deepEqual(issues.map((i) => i.kind), ['unknown_bundle']);
+});
+
 test('subkey delta allowed', () => {
   assert.deepEqual(validateCandidate(cand({ delta: '--speculative-config:num_speculative_tokens=5' }), profile, lists), []);
 });
@@ -97,6 +106,21 @@ test('digest covers all three parts', async () => {
 
   const p4 = await buildPlan({ ...base, workloadPath: w2 });
   assert.notEqual(planDigest(p4), d1, 'workload change alters digest');
+});
+
+test('plan freezes runtime profile fields (pods/benchMinutes/applyMinutes/llmRsiYaml)', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ersi-plan-'));
+  const w = join(dir, 'w.json');
+  writeFileSync(w, '{}');
+  const prof = { name: 'dsv41flash', llmRsiYaml: 'config/targets/dsv41flash.yaml', isolated: true, pods: { prefill: 'test_p', decode: 'test_d' }, benchMinutes: 40, applyMinutes: 25 };
+  const base = { runId: 'r3', target: 'dsv41flash', profile: prof, yamlSha256: 'y1', candidates: [cand()], maxRounds: 1, workloadPath: w };
+  const p = await buildPlan(base);
+  assert.deepEqual(p.pods, { prefill: 'test_p', decode: 'test_d' });
+  assert.equal(p.benchMinutes, 40);
+  assert.equal(p.applyMinutes, 25);
+  assert.equal(p.llmRsiYaml, 'config/targets/dsv41flash.yaml');
+  const p2 = await buildPlan({ ...base, profile: { ...prof, benchMinutes: 41 } });
+  assert.notEqual(planDigest(p2), planDigest(p), 'benchMinutes change alters digest');
 });
 
 test('approvePlan writes plan.json + plan.digest', async () => {
