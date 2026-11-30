@@ -1,0 +1,50 @@
+# E-RSI P6 靶机验收清单
+
+> 状态：**阻塞于配额决策**。隔离靶机 `test_dsv41flash_*_99` 当前停止，配额节点
+> **2026-12-11 到期**，续期/释放决策未定。本清单全部为远端步骤，执行前逐项确认。
+
+## 前置
+
+- [ ] 1. 配额决策拍板（2026-12-11 前）：续期或释放，入 llm-rsi `docs/next-steps.md`
+- [ ] 2. 恢复三件套：按 llm-rsi `docs/topology-pd-dsv41flash.md` §生命周期与恢复（PD 三件套
+      1P1D1Router，vllm-openai:v0.33.0，2×8 H20-3e）
+- [ ] 3. `llmrsi doctor --remote` 通过（期望 remote source: gateway ~76KB in ~300ms，
+      `missingFamilies: []`）；`wbterm doctor` + `wbterm auth sync` + `wbterm login` 重建会话
+- [ ] 4. 冻结 workload：复用 2026-11-28 验证过的 20m×40 并发回放契约（`lookback_1109` 窗口），
+      写入 run.workload.json；`llmrsi bench plan` 通过 preflight
+- [ ] 5. 凭据就位：`~/.local/state/llm-rsi/eas.json`（0600）；E-RSI 档案
+      `config/targets/dsv41flash.json` 更新为真实靶机信息（isolated: true、pods 映射、
+      benchMinutes = 实际压测窗口分钟数）
+
+## 三类候选计划（验收对象）
+
+| 类 | 候选 | 期望判定（与 2026-11-28 人工结论一致） |
+| --- | --- | --- |
+| 正收益 | `bundle:prefill_deepep_ht_trio`（DeepEP HT + cudagraph NONE + adaptive_verification=false） | STRONG ACCEPT |
+| 负结论 | 白名单内已知劣化项（如 Prefill `--max-num-batched-tokens=16384`；注意该项已在 verified_bad，用 `--max-num-seqs` 反向劣化方向或先选档案中另一已知负项并临时授权） | ROLLBACK |
+| 噪声带 | ±2% 内中性项（如 Decode `--max-num-seqs 256→224` 小幅下调） | MARGINAL |
+
+> 注意：候选必须通过 E-RSI 结构校验（白名单/verified_bad/forbidden）。verified_bad 命中项
+> 会被自动剔除——验收「负结论」类时要用一个**尚未入档**但预期劣化的白名单取值，或先经人工
+> 决定是否临时调整档案。
+
+## 执行（夜间窗口内，可跨夜）
+
+- [ ] 6. `ersi plan --target dsv41flash --candidates <三类清单>` → 人工编辑
+      `candidates.draft.md` 核实
+- [ ] 7. `ersi approve <run-id>` → 核对授权范围摘要（3 候选 × 轮数上限 × 窗口）
+- [ ] 8. 窗口内 `ersi run --plan <run-id> --auto`；窗口将闭自动 pause，次夜 `ersi resume` 续跑
+- [ ] 9. 全程禁止人工终端输入（llm-rsi 终端串行纪律；自动化跑时人工不动同一终端）
+
+## 验收断言
+
+- [ ] 10. 三项判定分别 **STRONG ACCEPT / ROLLBACK / MARGINAL**，与 2026-11-28 人工编排结论一致
+- [ ] 11. 全程零人工终端输入；所有远端命令 receipt 在 `logs/` 可查
+- [ ] 12. 产物（receipt/judge.json/decision.md/SUMMARY.md/pareto.html）中无凭据值
+- [ ] 13. `ersi report <run-id>` 产出 SUMMARY.md + pareto.html，浏览器离线可开
+
+## 归档
+
+- [ ] 14. 结论摘要按 llm-rsi 惯例整理进 `docs/findings/<run-id>.md` 并提交；
+      原始产物 md5 校验后归档 `reference/baselines/`
+- [ ] 15. 判定阈值/噪声带若与假设不符，回写 E-RSI 档案 thresholds 并在此记录
