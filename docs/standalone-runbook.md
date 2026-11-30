@@ -11,9 +11,14 @@ cd /Users/weihaitong/work/X-RSI/E-RSI && npm install
 cd /Users/weihaitong/work/X-RSI/llm-rsi && npm install
 export PATH="$PATH:/Users/weihaitong/work/X-RSI/llm-rsi/bin:/Users/weihaitong/work/X-RSI/E-RSI/bin"
 
-# 2. Pi 认证（E-RSI 的模型凭据，只配一次）
-pi auth login anthropic          # 浏览器登录；或 pi auth login anthropic --api-key <key>
-pi auth check --json             # 必须 ok
+# 2. Pi 模型凭据（E-RSI 的模型底座；自部署模型已配好，无需 pi auth login）
+#   提供方 wizard-local 已在 ~/.pi/agent/models.json 配好：
+#   endpoint https://huu.dqy.ink/v1（openai-completions），apiKey 明文在 models.json 里
+pi auth check --provider wizard-local --json        # 期望 {"status":"ready"}
+#   模型选择：E-RSI 档案 piModel 字段透传（config/targets/<name>.json）
+#   当前 dsv41flash → "wizard-local/gpt-6-luna"（gemini-4-neon 个人配额 2026-12-03 15:01 重置）
+#   换模型：改档案 piModel；配额耗尽报 429 时看 errorMessage 的重置时间
+#   安全：chmod 600 ~/.pi/agent/models.json（默认 0444 含明文 key；泄露过请轮换）
 
 # 3. 自检
 ersi doctor                      # llm-rsi 路径 / pi / 档案 全 ok
