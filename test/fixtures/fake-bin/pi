@@ -11,6 +11,14 @@ switch (c) {
     console.log('plain text output');
     process.exit(0);
     break;
+  case 'markdown':
+    console.log(
+      '```json\n' +
+        JSON.stringify({ candidates: [{ id: 'c1', delta: '--max-num-seqs=224', kind: 'single', pod: 'prefill', engramClass: false, expected: 'x', rationale: 't' }] }) +
+        '\n```',
+    );
+    process.exit(0);
+    break;
   default:
     console.log(JSON.stringify({ ok: true, result: { x: 1 } }));
     process.exit(0);

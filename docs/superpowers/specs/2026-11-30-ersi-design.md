@@ -167,6 +167,12 @@ experiments/YYYYMMDD-HHMMSS-<slug>/
 [收敛]  ACCEPT → 候选配置成为下轮基线；ROLLBACK/MARGINAL → E-RSI 经 wbterm 用 apply 备份
         原件（script.before.sh，sha256 校验）重启恢复基线并过健康门；ROLLBACK 候选入
         verified_bad 建议（人工确认后入档），MARGINAL 标记待长测
+        **实施偏差（整支复查后修订）**：v1 收敛语义改为「每轮结束一律恢复冻结基线（apply 自身
+        回滚的除外），ACCEPT 不自动成为下轮基线」——llmrsi apply 渲染源是 llm-rsi 仓库模板，
+        E-RSI 不修改 llm-rsi 即无法推进基线；采纳配置由人工固化进 scripts/pd/current（llm-rsi
+        惯例）后入下一计划。恢复源 = apply 真实备份 `rollback/launch.before.sh`（sha256 与
+        apply.json 对账），非本地模板副本。预载审批物化、bench preflight 必过、臂级唯一
+        manifest、SOP 起止帧派生指标等契约对齐见实施台账 Rulings。
 ```
 
 判定引擎（llm-rsi M5 §3.2 规格，阈值按 E-RSI 靶机档案可配）：

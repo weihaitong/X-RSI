@@ -31,10 +31,15 @@
 ## 执行（夜间窗口内，可跨夜）
 
 - [ ] 6. `ersi plan --target dsv41flash --candidates <三类清单>` → 人工编辑
-      `candidates.draft.md` 核实
-- [ ] 7. `ersi approve <run-id>` → 核对授权范围摘要（3 候选 × 轮数上限 × 窗口）
+      `candidates.draft.md` 核实（approve 以 md 的 ✅ 行为准并重跑校验）
+- [ ] 7. `ersi approve <run-id>` → 核对冻结候选清单（3 候选 × 轮数上限 × 窗口）
 - [ ] 8. 窗口内 `ersi run --plan <run-id> --auto`；窗口将闭自动 pause，次夜 `ersi resume` 续跑
 - [ ] 9. 全程禁止人工终端输入（llm-rsi 终端串行纪律；自动化跑时人工不动同一终端）
+
+> v1 收敛语义（复查后修订）：**每轮结束一律恢复冻结基线**（ACCEPT 亦然）——采纳配置由人工
+> 固化进 llm-rsi `scripts/pd/current/` 后再入下一计划；单计划内候选必须同 pod 角色。
+> 无人值守（auto）由 E-RSI 在计划授权范围内物化 llm-rsi 审批文件（有界 expiresAt）；
+> 生产逐轮确认由 `ersi approve-run` 同时写 llm-rsi 审批文件。
 
 ## 验收断言
 

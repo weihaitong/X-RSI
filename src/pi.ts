@@ -63,9 +63,21 @@ export async function runPi(opts: {
 
   if (exitCode === 'timeout') return { ok: false, output: null, sessionId: opts.sessionId, logPath, error: 'timeout' };
   if (exitCode !== 0) return { ok: false, output: null, sessionId: opts.sessionId, logPath, error: `exit ${exitCode}` };
-  try {
-    return { ok: true, output: JSON.parse(stdout), sessionId: opts.sessionId, logPath };
-  } catch {
-    return { ok: false, output: null, sessionId: opts.sessionId, logPath, error: 'output is not JSON' };
-  }
+  const parse = (text: string): unknown | null => {
+    try {
+      return JSON.parse(text);
+    } catch {
+      // markdown 围栏兼容：剥 ```json ... ``` 后重试
+      const stripped = text.replace(/^```(?:json)?\s*\n?/i, '').replace(/\n?```\s*$/, '').trim();
+      if (stripped === text) return null;
+      try {
+        return JSON.parse(stripped);
+      } catch {
+        return null;
+      }
+    }
+  };
+  const parsed = parse(stdout);
+  if (parsed === null) return { ok: false, output: null, sessionId: opts.sessionId, logPath, error: 'output is not JSON' };
+  return { ok: true, output: parsed, sessionId: opts.sessionId, logPath };
 }

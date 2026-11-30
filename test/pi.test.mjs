@@ -41,6 +41,12 @@ test('json output parsed', async () => {
   assert.equal(r.sessionId, 's1');
 });
 
+test('markdown-fenced json output parsed', async () => {
+  const r = await withEnv({ PATH: `${fakeBinDir}:${process.env.PATH}`, FAKE_PI_CASE: 'markdown' }, () => runPi(baseOpts));
+  assert.equal(r.ok, true);
+  assert.equal(r.output.candidates.length, 1);
+});
+
 test('non-json stdout → ok:false', async () => {
   const r = await withEnv({ PATH: `${fakeBinDir}:${process.env.PATH}`, FAKE_PI_CASE: 'text' }, () => runPi(baseOpts));
   assert.equal(r.ok, false);

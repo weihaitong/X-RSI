@@ -115,9 +115,19 @@ async function cmdDoctor(): Promise<number> {
   return ok ? 0 : 1;
 }
 
+function stripFences(text: string): string {
+  return text
+    .replace(/^```(?:json)?\s*\n?/i, '')
+    .replace(/\n?```\s*$/, '')
+    .trim();
+}
+
 function extractCandidates(output: unknown): Candidate[] {
-  const o = output as { candidates?: Candidate[]; result?: { candidates?: Candidate[] } };
-  return o?.candidates ?? o?.result?.candidates ?? [];
+  if (typeof output === 'string') output = JSON.parse(stripFences(output));
+  const o = output as { candidates?: Candidate[]; result?: unknown };
+  let result = o?.result;
+  if (typeof result === 'string') result = JSON.parse(stripFences(result));
+  return o?.candidates ?? (result as { candidates?: Candidate[] })?.candidates ?? [];
 }
 
 async function cmdPlan(target: string, piMode: boolean, candidatesFile: string | undefined, workload: string | undefined, maxRounds: number): Promise<number> {
@@ -149,6 +159,7 @@ async function cmdPlan(target: string, piMode: boolean, candidatesFile: string |
     });
     if (!piRes.ok) fail(`pi failed: ${piRes.error}`, 1);
     candidates = extractCandidates(piRes.output);
+    if (candidates.length === 0) fail('pi produced no candidates', 1);
   } else if (candidatesFile) {
     candidates = JSON.parse(readFileSync(candidatesFile, 'utf8')) as Candidate[];
   } else {
@@ -184,10 +195,29 @@ async function cmdApprove(runId: string, workload: string | undefined, maxRounds
   const llmRsi = resolveLlmRsiPath();
   const runDir = join(experimentsDir(llmRsi), runId);
   const draftFile = join(runDir, 'candidates.draft.json');
+  const mdFile = join(runDir, 'candidates.draft.md');
   if (!existsSync(draftFile)) fail(`no draft in ${runDir} — run ersi plan first`, 2);
   const draft = JSON.parse(readFileSync(draftFile, 'utf8')) as { target: string; maxRounds: number; workload?: string; candidates: Candidate[] };
   const profile = loadProfile(draft.target);
-  if (draft.candidates.length === 0) fail('no candidates after validation — nothing to approve', 2);
+
+  // 人工核实结果以 draft.md 的 ✅ 行为准（增删改都发生在 md），approve 重跑结构校验
+  const mdText = existsSync(mdFile) ? readFileSync(mdFile, 'utf8') : '';
+  const keptIds = new Set([...mdText.matchAll(/^\s*-\s*✅\s+(\S+)/gm)].map((m) => m[1]));
+  const selected = draft.candidates.filter((c) => keptIds.has(c.id));
+  if (selected.length === 0) fail('no candidates selected in candidates.draft.md — nothing to approve', 2);
+
+  // 单计划单 pod 角色（llm-rsi 远端操作绑定当前 wbterm 会话，--pod 只推导角色不选会话）
+  const pods = new Set(selected.map((c) => c.pod));
+  if (pods.size > 1) fail(`mixed pod roles in one plan unsupported: ${[...pods].join(', ')} — split into separate runs`, 2);
+
+  const lists = parseYamlLists(readFileSync(join(llmRsi, profile.llmRsiYaml), 'utf8'));
+  const valid: Candidate[] = [];
+  for (const c of selected) {
+    const issues = validateCandidate(c, profile, lists);
+    if (issues.length > 0) fail(`candidate ${c.id} failed re-validation: ${issues[0].reason}`, 2);
+    valid.push(c);
+  }
+
   const wf = workload ?? draft.workload ?? profile.workload;
   if (!wf || !existsSync(wf)) fail(`workload file missing — pass --workload <path>`, 2);
 
@@ -196,12 +226,16 @@ async function cmdApprove(runId: string, workload: string | undefined, maxRounds
     target: draft.target,
     profile,
     yamlSha256: await sha256File(join(llmRsi, profile.llmRsiYaml)),
-    candidates: draft.candidates,
+    candidates: valid,
     maxRounds: maxRounds ?? draft.maxRounds,
     workloadPath: wf,
   });
   const { digest } = await approvePlan(runDir, plan);
   process.stdout.write(`plan frozen: ${digest}\n`);
+  process.stdout.write('冻结候选清单：\n');
+  for (const c of plan.candidates) {
+    process.stdout.write(`  ${c.id} ${c.delta}（${c.pod}）— ${c.rationale}\n`);
+  }
   process.stdout.write(
     `授权范围：${plan.candidates.length} 候选 × 上限 ${plan.maxRounds} 轮 · 窗口 ${plan.window.start}–${plan.window.end} · 模式 ${plan.mode === 'auto' ? '--auto 无人值守' : '生产逐轮确认'}\n`,
   );
@@ -214,7 +248,11 @@ async function cmdRun(runId: string, auto: boolean): Promise<number> {
   process.env.LLM_RSI = llmRsi;
   const runDir = runDirOf(llmRsi, runId);
   const plan = readPlan(llmRsi, runId);
-  if (auto && plan.mode !== 'auto') fail('--auto refused: production target requires per-round approval', 3);
+  // I6：--auto 判据重查运行期档案（approve 后把 isolated 改成 false 必须能撤销无人值守）
+  const profileNow = loadProfile(plan.target);
+  if (auto && (plan.mode !== 'auto' || !profileNow.isolated)) {
+    fail('--auto refused: production target requires per-round approval', 3);
+  }
   try {
     await runLoop({ runDir, plan, auto, llmRsiPath: llmRsi });
   } catch (err) {
@@ -233,6 +271,13 @@ async function cmdApproveRun(runId: string, round: string, digest: string): Prom
   const roundDir = join(runDir, 'rounds', round);
   mkdirSync(roundDir, { recursive: true });
   writeFileSync(join(roundDir, 'approval.json'), `${JSON.stringify({ digest, approvedAt: new Date().toISOString() }, null, 2)}\n`);
+  // 人工批准同时物化 llm-rsi 审批文件（per-round 模式的 apply 执行时 gate 复判需要）
+  const approvalDir = join(homedir(), '.local', 'state', 'llm-rsi');
+  mkdirSync(approvalDir, { recursive: true });
+  writeFileSync(
+    join(approvalDir, 'approval.json'),
+    `${JSON.stringify({ action: 'apply-params', approvedBy: 'human', expiresAt: new Date(Date.now() + 60 * 60_000).toISOString() }, null, 2)}\n`,
+  );
   process.stdout.write(`round ${round} approved\n`);
   return 0;
 }
@@ -318,6 +363,10 @@ async function main(): Promise<number> {
 
   const sub = positionals[0];
   const arg = (i: number) => positionals[i + 1];
+  if (values['max-rounds'] !== undefined) {
+    const n = Number(values['max-rounds']);
+    if (!Number.isInteger(n) || n < 1) fail('--max-rounds must be a positive integer', 2);
+  }
   switch (sub) {
     case 'doctor':
       return cmdDoctor();

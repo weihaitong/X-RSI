@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdtempSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir, homedir } from 'node:os';
 import { join, resolve, dirname } from 'node:path';
 import { buildPlan, approvePlan } from '../src/plan.ts';
@@ -133,4 +133,86 @@ test('plan with candidates file → draft written, exit 0', () => {
   assert.ok(runs.length >= 1);
   const runDir = join(fakeRoot, 'experiments', runs[runs.length - 1]);
   assert.ok(existsSync(join(runDir, 'candidates.draft.json')));
+});
+
+// ---- Pass 3（复查修复）新增 ----
+
+function draftSetup(home) {
+  const experiments = join(fakeRoot, 'experiments');
+  const runId = '20261130-000100-cli';
+  const runDir = join(experiments, runId);
+  mkdirSync(runDir, { recursive: true });
+  const candidates = [
+    { id: 'c1', delta: '--max-num-seqs=224', kind: 'single', pod: 'prefill', engramClass: false, expected: 'x', rationale: 't' },
+    { id: 'c2', delta: '--max-num-batched-tokens=8192', kind: 'single', pod: 'prefill', engramClass: false, expected: 'x', rationale: 't' },
+  ];
+  writeFileSync(join(runDir, 'candidates.draft.json'), JSON.stringify({ target: 'dsv41flash', maxRounds: 2, candidates }));
+  return { runId, runDir, candidates };
+}
+
+test('approve re-validates from draft.md: deleted candidate dropped', () => {
+  const { runId, runDir, candidates } = draftSetup();
+  // 人工删掉 c2：md 只剩 c1 的 ✅ 行
+  writeFileSync(join(runDir, 'candidates.draft.md'), '- ✅ c1 --max-num-seqs=224（prefill）— t\n- ❌ c2 已删除\n');
+  const wf = join(runDir, 'workload.json');
+  writeFileSync(wf, '{}');
+  const r = run(['approve', runId, '--workload', wf]);
+  assert.equal(r.status, 0, r.stderr);
+  const plan = JSON.parse(readFileSync(join(runDir, 'plan.json'), 'utf8'));
+  assert.deepEqual(plan.candidates.map((c) => c.id), ['c1']);
+});
+
+test('approve rejects mixed pod roles in one plan', () => {
+  const { runId, runDir } = draftSetup();
+  writeFileSync(
+    join(runDir, 'candidates.draft.json'),
+    JSON.stringify({
+      target: 'dsv41flash',
+      maxRounds: 2,
+      candidates: [
+        { id: 'c1', delta: '--max-num-seqs=224', kind: 'single', pod: 'prefill', engramClass: false, expected: 'x', rationale: 't' },
+        { id: 'c2', delta: '--max-num-seqs=192', kind: 'single', pod: 'decode', engramClass: false, expected: 'x', rationale: 't' },
+      ],
+    }),
+  );
+  writeFileSync(join(runDir, 'candidates.draft.md'), '- ✅ c1\n- ✅ c2\n');
+  const wf = join(runDir, 'workload.json');
+  writeFileSync(wf, '{}');
+  const r = run(['approve', runId, '--workload', wf]);
+  assert.equal(r.status, 2);
+  assert.ok(r.stderr.includes('pod'));
+});
+
+test('plan --pi strips markdown fences from pi output', () => {
+  const home = mkdtempSync(join(tmpdir(), 'ersi-cli-pi-'));
+  const wf = join(home, 'workload.json');
+  writeFileSync(wf, '{}');
+  const r = run(['plan', '--target', 'dsv41flash', '--pi', '--workload', wf], { HOME: home, FAKE_PI_CASE: 'markdown' });
+  assert.equal(r.status, 0, r.stderr);
+  const runs = readdirSync(join(fakeRoot, 'experiments')).filter((d) => d.startsWith('2026'));
+  const runDir = join(fakeRoot, 'experiments', runs[runs.length - 1]);
+  const draft = JSON.parse(readFileSync(join(runDir, 'candidates.draft.json'), 'utf8'));
+  assert.equal(draft.candidates.length, 1);
+});
+
+test('plan --max-rounds invalid → exit 2', () => {
+  const r = run(['plan', '--target', 'dsv41flash', '--candidates', '/tmp/x.json', '--max-rounds', 'abc']);
+  assert.equal(r.status, 2);
+});
+
+test('approve-run writes real llm-rsi approval (per-round human approval)', async () => {
+  const { runId } = await setupRun({ isolated: false });
+  const home = mkdtempSync(join(tmpdir(), 'ersi-home-apr-'));
+  const r = run(['approve-run', runId, '1', 'placeholder'], { HOME: home });
+  // digest 必错 → exit 3，不写审批
+  assert.equal(r.status, 3);
+  // 正确 digest → 写 roundDir 标记 + llm-rsi approval.json（action apply-params）
+  const planText = readFileSync(join(fakeRoot, 'experiments', runId, 'plan.json'), 'utf8');
+  const plan = JSON.parse(planText);
+  const digest = (await import('../src/plan.ts')).planDigest(plan);
+  const r2 = run(['approve-run', runId, '1', digest], { HOME: home });
+  assert.equal(r2.status, 0, r2.stderr);
+  const approval = join(home, '.local', 'state', 'llm-rsi', 'approval.json');
+  assert.ok(existsSync(approval), 'llm-rsi approval written');
+  assert.equal(JSON.parse(readFileSync(approval, 'utf8')).action, 'apply-params');
 });
