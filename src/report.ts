@@ -4,7 +4,7 @@ import { readFile, readdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { RunState } from './state.ts';
 
-const VERDICT_LABEL: Record<string, string> = { WIN: 'ACCEPT (1/2)' };
+const VERDICT_LABEL: Record<string, string> = { WIN: 'ACCEPT (1/2)', STRONG_ACCEPT: 'STRONG ACCEPT' };
 
 export async function renderSummary(runDir: string): Promise<string> {
   const state = JSON.parse(await readFile(join(runDir, 'state.json'), 'utf8')) as RunState;

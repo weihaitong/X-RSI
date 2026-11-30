@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, readFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { renderParetoHtml, renderSummary } from '../src/report.ts';
@@ -11,7 +11,8 @@ function fixtureRunDir() {
   const dir = mkdtempSync(join(tmpdir(), 'ersi-report-'));
   const round = (n, verdict, { ttft = 1800, tps = 900, kv = 33_000_000, restored = false } = {}) => {
     const rd = join(dir, 'rounds', String(n));
-    writeFileSync(join(rd, 'candidate.bench.json'), JSON.stringify({ ttft_ms: { p50: ttft }, output_tokens_per_s: tps }), { recursive: true });
+    mkdirSync(rd, { recursive: true });
+    writeFileSync(join(rd, 'candidate.bench.json'), JSON.stringify({ ttft_ms: { p50: ttft }, output_tokens_per_s: tps }));
     writeFileSync(join(rd, 'candidate.metrics.json'), JSON.stringify({ cache: { kvCapacityTokens: kv } }));
     writeFileSync(join(rd, 'judge.json'), JSON.stringify({ verdict, deltas: [{ metric: 'prefillMsPer1k', pctChange: -17.88 }] }));
     return { round: n, candidateId: `c${n}`, verdict, restored };
