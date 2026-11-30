@@ -3,6 +3,14 @@
 > 状态：**阻塞于配额决策**。隔离靶机 `test_dsv41flash_*_99` 当前停止，配额节点
 > **2026-12-11 到期**，续期/释放决策未定。本清单全部为远端步骤，执行前逐项确认。
 
+**借鉴的计划与实践**（11-28/29 已验证的试验，本清单全部口径沿用）：
+- 计划与 SOP：llm-rsi `docs/plans/2026-11-28-test-dsv41flash-autonomous-tuning-loop.md`
+  （20m×40 并发回放契约、双臂对照、判定判据）
+- 长窗口 A/B 方法：llm-rsi `docs/plans/2026-11-28-r0-vs-r3a-1h-ab.md`（60 分钟窗、
+  `Δrequest_prefill_time_seconds_sum/Δiteration_tokens_total` 派生主指标、
+  噪声带与 bootstrap CI 判读）
+- 闭环规格：llm-rsi `docs/plans/2026-11-28-m4-apply-m5-loop.md`（M5 §3.2 判定阈值来源）
+
 ## 前置
 
 - [ ] 1. 配额决策拍板（2026-12-11 前）：续期或释放，入 llm-rsi `docs/next-steps.md`

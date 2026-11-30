@@ -3,7 +3,13 @@
   "llmRsiYaml": "config/targets/dsv41flash.yaml",
   "isolated": true,
   "pods": {
-    "prefill": "test_p",
-    "decode": "test_d"
+    "prefill": "test_dsv41flash_prefill_99",
+    "decode": "test_dsv41flash_decode_99"
+  },
+  "benchMinutes": 20,
+  "applyMinutes": 30,
+  "window": {
+    "start": "21:00",
+    "end": "24:00"
   }
 }
