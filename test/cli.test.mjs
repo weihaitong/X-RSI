@@ -1,0 +1,136 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { chmodSync, existsSync, mkdtempSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs';
+import { tmpdir, homedir } from 'node:os';
+import { join, resolve, dirname } from 'node:path';
+import { buildPlan, approvePlan } from '../src/plan.ts';
+import { sha256File } from '../src/config.ts';
+
+const repoRoot = resolve(import.meta.dirname, '..');
+const ersi = join(repoRoot, 'bin', 'ersi');
+const fakeRoot = resolve(import.meta.dirname, 'fixtures/fake-llm-rsi');
+const fakeBin = resolve(import.meta.dirname, 'fixtures/fake-bin');
+const nodeDir = dirname(process.execPath);
+
+function run(args, env = {}) {
+  return spawnSync(ersi, args, {
+    encoding: 'utf8',
+    env: { ...process.env, ERSI_LLM_RSI: fakeRoot, PATH: `${fakeBin}:${nodeDir}:/usr/bin:/bin`, HOME: homedir(), ...env },
+  });
+}
+
+function fakeHomeWithEas() {
+  const home = mkdtempSync(join(tmpdir(), 'ersi-home-'));
+  const easDir = join(home, '.local', 'state', 'llm-rsi');
+  mkdirSync(easDir, { recursive: true });
+  const eas = join(easDir, 'eas.json');
+  writeFileSync(eas, '{}');
+  chmodSync(eas, 0o600);
+  return home;
+}
+
+async function setupRun({ isolated = true } = {}) {
+  const experiments = join(fakeRoot, 'experiments');
+  const runId = `20261130-000000-cli`;
+  const runDir = join(experiments, runId);
+  mkdirSync(runDir, { recursive: true });
+  const workload = join(runDir, 'workload.json');
+  writeFileSync(workload, '{}');
+  const profile = { name: 'dsv41flash', llmRsiYaml: 'config/targets/dsv41flash.yaml', isolated };
+  const plan = await buildPlan({
+    runId, target: 'dsv41flash', profile,
+    yamlSha256: await sha256File(join(fakeRoot, 'config/targets/dsv41flash.yaml')),
+    candidates: [{ id: 'c1', delta: '--max-num-seqs=224', kind: 'single', pod: 'prefill', engramClass: false, expected: 'x', rationale: 't' }],
+    maxRounds: 1, workloadPath: workload,
+  });
+  await approvePlan(runDir, plan);
+  return { runId, runDir };
+}
+
+test('unknown subcommand → exit 2', () => {
+  const r = run(['frobnicate']);
+  assert.equal(r.status, 2);
+});
+
+test('run --auto on production profile → exit 3', async () => {
+  const { runId } = await setupRun({ isolated: false });
+  const r = run(['run', '--plan', runId, '--auto']);
+  assert.equal(r.status, 3);
+  assert.ok(r.stderr.includes('production target'));
+});
+
+test('doctor all ok → exit 0, no credential values', () => {
+  const home = fakeHomeWithEas();
+  const r = run(['doctor'], { HOME: home });
+  assert.equal(r.status, 0);
+  assert.ok(r.stdout.includes('eas.json'), 'eas.json status shown');
+  assert.ok(!r.stdout.includes('"token"'), 'no credential values printed');
+});
+
+test('doctor missing pi → exit 1', () => {
+  const r = run(['doctor'], { PATH: `${nodeDir}:/usr/bin:/bin` });
+  assert.equal(r.status, 1);
+  assert.ok(r.stdout.includes('pi: MISSING'));
+});
+
+test('plan --candidates missing file → exit 2', () => {
+  const r = run(['plan', '--target', 'dsv41flash', '--candidates', '/nonexistent/c.json', '--workload', '/tmp/x.json']);
+  assert.equal(r.status, 2);
+});
+
+test('help lists all subcommands', () => {
+  const r = run(['--help']);
+  assert.equal(r.status, 0);
+  for (const s of ['plan', 'approve', 'run', 'approve-run', 'status', 'watch', 'resume', 'report', 'doctor']) {
+    assert.ok(r.stdout.includes(s), `help mentions ${s}`);
+  }
+});
+
+test('approve-run digest mismatch → exit 3', async () => {
+  const { runId } = await setupRun();
+  const r = run(['approve-run', runId, '1', 'deadbeef']);
+  assert.equal(r.status, 3);
+});
+
+test('status shows run state', async () => {
+  const { runId } = await setupRun();
+  const r = run(['status', runId]);
+  assert.equal(r.status, 0);
+  assert.ok(r.stdout.includes('phase'));
+});
+
+test('report generates SUMMARY.md + pareto.html', async () => {
+  const { runId, runDir } = await setupRun();
+  const st = { runId, phase: 'completed', round: 1, step: 'baseline', queue: [], winsInARow: {}, pendingConfirm: null, rounds: [], paused: null };
+  writeFileSync(join(runDir, 'state.json'), JSON.stringify(st));
+  const r = run(['report', runId]);
+  assert.equal(r.status, 0);
+  assert.ok(existsSync(join(runDir, 'SUMMARY.md')));
+  assert.ok(existsSync(join(runDir, 'pareto.html')));
+});
+
+test('watch prints and exits on terminal phase', async () => {
+  const { runId, runDir } = await setupRun();
+  const st = { runId, phase: 'completed', round: 1, step: 'baseline', queue: [], winsInARow: {}, pendingConfirm: null, rounds: [], paused: null };
+  writeFileSync(join(runDir, 'state.json'), JSON.stringify(st));
+  const r = run(['watch', runId, '--interval', '50']);
+  assert.equal(r.status, 0);
+  assert.ok(r.stdout.includes('completed'));
+});
+
+test('plan with candidates file → draft written, exit 0', () => {
+  const candidates = [{ id: 'c1', delta: '--max-num-seqs=224', kind: 'single', pod: 'prefill', engramClass: false, expected: 'x', rationale: 't' }];
+  const dir = mkdtempSync(join(tmpdir(), 'ersi-cli-'));
+  const cf = join(dir, 'candidates.json');
+  writeFileSync(cf, JSON.stringify(candidates));
+  const wf = join(dir, 'workload.json');
+  writeFileSync(wf, '{}');
+  const r = run(['plan', '--target', 'dsv41flash', '--candidates', cf, '--workload', wf]);
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(r.stdout.includes('approve'), 'next step hinted');
+  const runs = readdirSync(join(fakeRoot, 'experiments')).filter((d) => d.startsWith('2026'));
+  assert.ok(runs.length >= 1);
+  const runDir = join(fakeRoot, 'experiments', runs[runs.length - 1]);
+  assert.ok(existsSync(join(runDir, 'candidates.draft.json')));
+});
