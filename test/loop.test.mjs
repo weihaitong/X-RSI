@@ -16,7 +16,7 @@ const yamlPath = join(fakeRoot, 'config/targets/dsv41flash.yaml');
 const benchOk = { success_rate: 1, success: { ok: 7500, total: 7500 }, error_breakdown: null, tpot_ms: { p50: 25 }, ttft_ms: { p50: 2380 }, sample_count: 7500 };
 const metricsFrame = { missingFamilies: [], cache: { kvUsagePct: 20 }, counters: { preemptions: 0 }, kvTransfer: { failedTransfers: 0 } };
 const promFrame = (sum, iter) => `vllm:request_prefill_time_seconds_sum ${sum}\nvllm:iteration_tokens_total ${iter}\n`;
-const planOut = JSON.stringify({ runId: 'arm', remoteScript: 'echo loadgen-start', manifest: { client: { remoteDir: '/ignored' } }, preflight: { ok: true } });
+const planOut = JSON.stringify({ runId: 'arm', remoteScript: 'nohup python3 ./emul.py -m dsv41flash -s 1.0 > smoke.log 2>&1 &', manifest: { client: { remoteDir: '/ignored' } }, preflight: { ok: true } });
 
 function cand(over = {}) {
   return { id: 'c1', delta: '--max-num-seqs=224', kind: 'single', pod: 'prefill', engramClass: false, expected: 'improve ttft', rationale: 'test', ...over };
@@ -71,6 +71,7 @@ async function setupPlan({ confirmRuns = 2, isolated = true, candidates = [cand(
   const profile = {
     name: 'dsv41flash', llmRsiYaml: 'config/targets/dsv41flash.yaml', isolated,
     thresholds: { confirmRuns }, pods: { prefill: 'test_p', decode: 'test_d' }, benchMinutes: 20, applyMinutes: 30,
+    emulatorExtraArgs: ['--multiplier', '1.55', '--agent'],
   };
   const plan = await buildPlan({
     runId: 'r1', target: 'dsv41flash', profile,
@@ -113,7 +114,7 @@ function benchArm(s, endSum, iterTokens = 100, endMissing = false) {
   s.on((b, a) => b === 'wbterm' && a[0] === 'exec' && a[1].includes('request_prefill_time_seconds_sum'), {
     stdout: promFrame(0, 0), // 起始帧
   });
-  s.on((b, a) => b === 'wbterm' && a[0] === 'exec' && a[1].includes('loadgen-start'), { stdout: 'started pid 42' });
+  s.on((b, a) => b === 'wbterm' && a[0] === 'exec' && a[1].includes('emul.py'), { stdout: 'started pid 42' });
   s.on((b, a) => b === 'wbterm' && a[0] === 'exec' && a[1].includes('evaluation/models_results'), {
     stdout: '/tmp/ersi-arm/evaluation/models_results/20_PaNormalSet_x.jsonl\n',
   });
@@ -171,6 +172,8 @@ test('R3a accept path: verdict STRONG_ACCEPT, baseline restored (v1 收敛语义
   assert.equal(state.rounds[0].verdict, 'STRONG_ACCEPT');
   assert.equal(state.rounds[0].restored, true, 'v1: every round restores frozen baseline');
   assert.ok(s.approvalAtPlan, 'llm-rsi approval materialized before gate');
+  const execCall = s.calls.find((c) => c.startsWith('wbterm exec') && c.includes('emul.py'));
+  assert.ok(execCall && execCall.includes('--multiplier 1.55 --agent'), 'emulator extra args injected into rendered script');
   assert.ok(s.calls.some((c) => c.includes('restore-baseline')));
   assert.ok(s.calls.filter((c) => c.startsWith('llmrsi metrics')).every((c) => c.includes('--source terminal')), 'metrics via terminal source');
   assert.ok(s.calls.some((c) => c.startsWith('llmrsi health') && c.includes('--source terminal')), 'health via terminal source');
@@ -441,4 +444,12 @@ test('per-round mode: no approval → round SKIPPED with record', async () => {
   assert.equal(state.phase, 'completed');
   assert.equal(state.rounds[0].verdict, 'SKIPPED');
   assert.ok(!s.calls.some((c) => c.includes('--confirm-digest')));
+});
+
+test('injectEmulatorArgs: pure injection into emulator line', async () => {
+  const { injectEmulatorArgs } = await import('../src/loop.ts');
+  const src = 'nohup python3 ./emul.py -m x -s 1.0 > log 2>&1 &';
+  assert.equal(injectEmulatorArgs(src, ['--multiplier', '1.55', '--agent']), 'nohup python3 ./emul.py --multiplier 1.55 --agent -m x -s 1.0 > log 2>&1 &');
+  assert.equal(injectEmulatorArgs('echo no-emulator', ['--x']), 'echo no-emulator', 'no match → unchanged');
+  assert.equal(injectEmulatorArgs(src, []), src, 'empty args → unchanged');
 });

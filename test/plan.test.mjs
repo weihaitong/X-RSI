@@ -124,6 +124,10 @@ test('plan freezes runtime profile fields (pods/benchMinutes/applyMinutes/llmRsi
   assert.notEqual(planDigest(p2), planDigest(p), 'benchMinutes change alters digest');
   const p3 = await buildPlan({ ...base, profile: { ...prof, metricsSource: 'auto' } });
   assert.notEqual(planDigest(p3), planDigest(p), 'metricsSource change alters digest');
+  assert.deepEqual(p.emulatorExtraArgs, []);
+  const p4 = await buildPlan({ ...base, profile: { ...prof, emulatorExtraArgs: ['--multiplier', '1.55'] } });
+  assert.deepEqual(p4.emulatorExtraArgs, ['--multiplier', '1.55']);
+  assert.notEqual(planDigest(p4), planDigest(p), 'emulatorExtraArgs change alters digest');
 });
 
 test('approvePlan writes plan.json + plan.digest', async () => {

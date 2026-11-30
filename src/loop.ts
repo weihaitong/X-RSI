@@ -40,6 +40,13 @@ export function extractGauge(promText: string, family: string): number | undefin
   return Number.isFinite(n) ? n : undefined;
 }
 
+/** 把额外参数注入渲染脚本的 emulator 调用行（llm-rsi renderRemoteScript 不含 multiplier/agent 等实测口径参数）。 */
+export function injectEmulatorArgs(script: string, extraArgs: string[]): string {
+  if (extraArgs.length === 0) return script;
+  if (!script.includes('python3 ./emul.py ')) return script;
+  return script.replace('python3 ./emul.py ', `python3 ./emul.py ${extraArgs.join(' ')} `);
+}
+
 /** SOP 派生量：prefill ms/1k uncached = Δprefill_seconds_sum × 1000 / Δiteration_tokens_total。 */
 export function derivePrefillMsPer1k(promStart: string, promEnd: string): number | undefined {
   const s0 = extractGauge(promStart, PREFILL_SUM_GAUGE);
@@ -247,7 +254,8 @@ export async function runLoop(opts: {
         if (planRes.exitCode !== 0 || planJson.preflight?.ok === false) {
           throw new LoopError(`bench preflight failed (exit ${planRes.exitCode}): ${JSON.stringify(planJson.preflight)}`);
         }
-        const remoteScript: string = planJson.remoteScript;
+        // 渲染脚本对齐实测口径：注入档案登记的 emulator 额外参数（--multiplier 1.55 --agent）
+        const remoteScript: string = injectEmulatorArgs(planJson.remoteScript, plan.emulatorExtraArgs);
 
         if (plan.mode === 'auto') await materializeApproval('loadgen');
         const gate = await call(['gate', 'loadgen']);

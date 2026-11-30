@@ -29,6 +29,7 @@ test('loadProfile loads sample and rejects unknown', () => {
   assert.deepEqual(p.pods, { prefill: 'test_dsv41flash_prefill_99', decode: 'test_dsv41flash_decode_99' });
   assert.equal(p.benchMinutes, 20);
   assert.equal(p.metricsSource, 'terminal');
+  assert.deepEqual(p.emulatorExtraArgs, ['--multiplier', '1.55', '--agent']);
   assert.throws(() => loadProfile('no-such-target'));
 });
 

@@ -28,6 +28,8 @@ export type TargetProfile = {
   applyMinutes?: number;
   /** 观测通道：gateway 走 eas.json 直连；terminal 走 wbterm 会话（无对外路由的靶机唯一通道）。默认 terminal */
   metricsSource?: 'gateway' | 'terminal' | 'auto';
+  /** 注入渲染脚本 emulator 命令行的额外参数（与 11-28/29 实测口径对齐，如 --multiplier 1.55 --agent）。默认空 */
+  emulatorExtraArgs?: string[];
 };
 
 const repoRoot = resolve(dirname(import.meta.dirname));
