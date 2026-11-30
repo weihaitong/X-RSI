@@ -22,6 +22,9 @@
 - [ ] 4. 凭据就位：`~/.local/state/llm-rsi/eas.json`（0600）；E-RSI 档案
       `config/targets/dsv41flash.json` 为真实靶机信息（isolated: true、pods 映射、
       benchMinutes = 实际压测窗口分钟数）
+- [x] 5. 基线模板已对齐生产实测（2026-11-30）：`scripts/pd/current/p_dep8_v0.33.0.sh`
+      `--max-num-seqs 64→32`；生产 `nfmc_maas_dsv41flash_prefill_1` 实测口径 =
+      **32 + kv_load_failure_policy fail**（apply dry-run 已验证渲染）
 
 ## 三类候选计划（验收对象）
 
