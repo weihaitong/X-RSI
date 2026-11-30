@@ -1,7 +1,7 @@
 # E-RSI P6 靶机验收清单
 
-> 状态：**阻塞于配额决策**。隔离靶机 `test_dsv41flash_*_99` 当前停止，配额节点
-> **2026-12-11 到期**，续期/释放决策未定。本清单全部为远端步骤，执行前逐项确认。
+> 状态：隔离靶机 `test_dsv41flash_*_99` 当前停止（人工停止），恢复三件套后即可执行
+> 本清单（配额可持续使用，无到期阻塞）。本清单全部为远端步骤，执行前逐项确认。
 
 **借鉴的计划与实践**（11-28/29 已验证的试验，本清单全部口径沿用）：
 - 计划与 SOP：llm-rsi `docs/plans/2026-11-28-test-dsv41flash-autonomous-tuning-loop.md`
@@ -13,15 +13,14 @@
 
 ## 前置
 
-- [ ] 1. 配额决策拍板（2026-12-11 前）：续期或释放，入 llm-rsi `docs/next-steps.md`
-- [ ] 2. 恢复三件套：按 llm-rsi `docs/topology-pd-dsv41flash.md` §生命周期与恢复（PD 三件套
+- [ ] 1. 恢复三件套：按 llm-rsi `docs/topology-pd-dsv41flash.md` §生命周期与恢复（PD 三件套
       1P1D1Router，vllm-openai:v0.33.0，2×8 H20-3e）
-- [ ] 3. `llmrsi doctor --remote` 通过（期望 remote source: gateway ~76KB in ~300ms，
+- [ ] 2. `llmrsi doctor --remote` 通过（期望 remote source: gateway ~76KB in ~300ms，
       `missingFamilies: []`）；`wbterm doctor` + `wbterm auth sync` + `wbterm login` 重建会话
-- [ ] 4. 冻结 workload：复用 2026-11-28 验证过的 20m×40 并发回放契约（`lookback_1109` 窗口），
+- [ ] 3. 冻结 workload：复用 2026-11-28 验证过的 20m×40 并发回放契约（`lookback_1109` 窗口），
       写入 run.workload.json；`llmrsi bench plan` 通过 preflight
-- [ ] 5. 凭据就位：`~/.local/state/llm-rsi/eas.json`（0600）；E-RSI 档案
-      `config/targets/dsv41flash.json` 更新为真实靶机信息（isolated: true、pods 映射、
+- [ ] 4. 凭据就位：`~/.local/state/llm-rsi/eas.json`（0600）；E-RSI 档案
+      `config/targets/dsv41flash.json` 为真实靶机信息（isolated: true、pods 映射、
       benchMinutes = 实际压测窗口分钟数）
 
 ## 三类候选计划（验收对象）
@@ -38,11 +37,11 @@
 
 ## 执行（夜间窗口内，可跨夜）
 
-- [ ] 6. `ersi plan --target dsv41flash --candidates <三类清单>` → 人工编辑
+- [ ] 5. `ersi plan --target dsv41flash --candidates <三类清单>` → 人工编辑
       `candidates.draft.md` 核实（approve 以 md 的 ✅ 行为准并重跑校验）
-- [ ] 7. `ersi approve <run-id>` → 核对冻结候选清单（3 候选 × 轮数上限 × 窗口）
-- [ ] 8. 窗口内 `ersi run --plan <run-id> --auto`；窗口将闭自动 pause，次夜 `ersi resume` 续跑
-- [ ] 9. 全程禁止人工终端输入（llm-rsi 终端串行纪律；自动化跑时人工不动同一终端）
+- [ ] 6. `ersi approve <run-id>` → 核对冻结候选清单（3 候选 × 轮数上限 × 窗口）
+- [ ] 7. 窗口内 `ersi run --plan <run-id> --auto`；窗口将闭自动 pause，次夜 `ersi resume` 续跑
+- [ ] 8. 全程禁止人工终端输入（llm-rsi 终端串行纪律；自动化跑时人工不动同一终端）
 
 > v1 收敛语义（复查后修订）：**每轮结束一律恢复冻结基线**（ACCEPT 亦然）——采纳配置由人工
 > 固化进 llm-rsi `scripts/pd/current/` 后再入下一计划；单计划内候选必须同 pod 角色。
@@ -51,13 +50,13 @@
 
 ## 验收断言
 
-- [ ] 10. 三项判定分别 **STRONG ACCEPT / ROLLBACK / MARGINAL**，与 2026-11-28 人工编排结论一致
-- [ ] 11. 全程零人工终端输入；所有远端命令 receipt 在 `logs/` 可查
-- [ ] 12. 产物（receipt/judge.json/decision.md/SUMMARY.md/pareto.html）中无凭据值
-- [ ] 13. `ersi report <run-id>` 产出 SUMMARY.md + pareto.html，浏览器离线可开
+- [ ] 9. 三项判定分别 **STRONG ACCEPT / ROLLBACK / MARGINAL**，与 2026-11-28 人工编排结论一致
+- [ ] 10. 全程零人工终端输入；所有远端命令 receipt 在 `logs/` 可查
+- [ ] 11. 产物（receipt/judge.json/decision.md/SUMMARY.md/pareto.html）中无凭据值
+- [ ] 12. `ersi report <run-id>` 产出 SUMMARY.md + pareto.html，浏览器离线可开
 
 ## 归档
 
-- [ ] 14. 结论摘要按 llm-rsi 惯例整理进 `docs/findings/<run-id>.md` 并提交；
+- [ ] 13. 结论摘要按 llm-rsi 惯例整理进 `docs/findings/<run-id>.md` 并提交；
       原始产物 md5 校验后归档 `reference/baselines/`
-- [ ] 15. 判定阈值/噪声带若与假设不符，回写 E-RSI 档案 thresholds 并在此记录
+- [ ] 14. 判定阈值/噪声带若与假设不符，回写 E-RSI 档案 thresholds 并在此记录
