@@ -1,0 +1,9 @@
+{
+  "name": "dsv41flash",
+  "llmRsiYaml": "config/targets/dsv41flash.yaml",
+  "isolated": true,
+  "pods": {
+    "prefill": "test_p",
+    "decode": "test_d"
+  }
+}
