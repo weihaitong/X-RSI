@@ -4,25 +4,12 @@ import { mkdtempSync, readFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { observe } from '../src/observe.ts';
+import { withEnv } from './helpers.mjs';
 
 const fakeRoot = resolve(import.meta.dirname, 'fixtures/fake-llm-rsi');
 
 function freshRunDir() {
   return mkdtempSync(join(tmpdir(), 'ersi-observe-'));
-}
-
-function withEnv(env, fn) {
-  const saved = {};
-  for (const [k, v] of Object.entries(env)) {
-    saved[k] = process.env[k];
-    process.env[k] = v;
-  }
-  return fn().finally(() => {
-    for (const k of Object.keys(env)) {
-      if (saved[k] === undefined) delete process.env[k];
-      else process.env[k] = saved[k];
-    }
-  });
 }
 
 test('serial order snapshot→metrics→topo→params', async () => {
