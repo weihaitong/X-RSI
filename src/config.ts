@@ -26,6 +26,8 @@ export type TargetProfile = {
   benchMinutes?: number;
   /** apply 状态机最坏耗时分钟数（窗口预算用，≥18min health 超时），默认 30 */
   applyMinutes?: number;
+  /** 观测通道：gateway 走 eas.json 直连；terminal 走 wbterm 会话（无对外路由的靶机唯一通道）。默认 terminal */
+  metricsSource?: 'gateway' | 'terminal' | 'auto';
 };
 
 const repoRoot = resolve(dirname(import.meta.dirname));

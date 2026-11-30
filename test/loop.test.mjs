@@ -172,6 +172,8 @@ test('R3a accept path: verdict STRONG_ACCEPT, baseline restored (v1 收敛语义
   assert.equal(state.rounds[0].restored, true, 'v1: every round restores frozen baseline');
   assert.ok(s.approvalAtPlan, 'llm-rsi approval materialized before gate');
   assert.ok(s.calls.some((c) => c.includes('restore-baseline')));
+  assert.ok(s.calls.filter((c) => c.startsWith('llmrsi metrics')).every((c) => c.includes('--source terminal')), 'metrics via terminal source');
+  assert.ok(s.calls.some((c) => c.startsWith('llmrsi health') && c.includes('--source terminal')), 'health via terminal source');
 });
 
 test('R1 rollback path: judge ROLLBACK → restore from rollback backup + health', async () => {

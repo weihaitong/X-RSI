@@ -25,6 +25,7 @@ export type Plan = {
   pods?: { prefill?: string; decode?: string };
   benchMinutes: number;
   applyMinutes: number;
+  metricsSource: 'gateway' | 'terminal' | 'auto';
   candidates: Candidate[];
   maxRounds: number;
   workloadPath: string;
@@ -132,6 +133,7 @@ export async function buildPlan(input: {
     pods: input.profile.pods,
     benchMinutes: input.profile.benchMinutes ?? 20,
     applyMinutes: input.profile.applyMinutes ?? 30,
+    metricsSource: input.profile.metricsSource ?? 'terminal',
     candidates: input.candidates,
     maxRounds: input.maxRounds,
     workloadPath: input.workloadPath,

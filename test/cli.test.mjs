@@ -68,6 +68,13 @@ test('doctor all ok → exit 0, no credential values', () => {
   assert.ok(!r.stdout.includes('"token"'), 'no credential values printed');
 });
 
+test('doctor without eas.json → exit 0 in terminal mode (WARN only)', () => {
+  const home = mkdtempSync(join(tmpdir(), 'ersi-home-noeas-'));
+  const r = run(['doctor'], { HOME: home });
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(r.stdout.includes('eas.json'), 'eas.json status shown');
+});
+
 test('doctor missing pi → exit 1', () => {
   const r = run(['doctor'], { PATH: `${nodeDir}:/usr/bin:/bin` });
   assert.equal(r.status, 1);

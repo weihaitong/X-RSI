@@ -91,14 +91,13 @@ async function cmdDoctor(): Promise<number> {
   process.stdout.write(`pi: ${piRes.status === 0 ? 'ok' : 'MISSING'}\n`);
   if (piRes.status !== 0) ok = false;
 
+  // eas.json 只服务网关通道；terminal 模式（默认）不需要 → 只报告状态，不参与退出码
   const eas = join(homedir(), '.local', 'state', 'llm-rsi', 'eas.json');
   if (existsSync(eas)) {
     const mode = statSync(eas).mode & 0o777;
     process.stdout.write(`eas.json: ${mode === 0o600 ? 'ok (0600)' : `present, mode ${mode.toString(8)}`}\n`);
-    if (mode !== 0o600) ok = false;
   } else {
-    process.stdout.write('eas.json: missing\n');
-    ok = false;
+    process.stdout.write('eas.json: missing (terminal 模式不需要；网关模式请按 llm-rsi control-plane 文档重建)\n');
   }
 
   const profilesDir = join(repoRoot, 'config', 'targets');

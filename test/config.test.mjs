@@ -28,6 +28,7 @@ test('loadProfile loads sample and rejects unknown', () => {
   // 真实三件套靶机（llm-rsi docs/topology-pd-dsv41flash.md §服务表）
   assert.deepEqual(p.pods, { prefill: 'test_dsv41flash_prefill_99', decode: 'test_dsv41flash_decode_99' });
   assert.equal(p.benchMinutes, 20);
+  assert.equal(p.metricsSource, 'terminal');
   assert.throws(() => loadProfile('no-such-target'));
 });
 

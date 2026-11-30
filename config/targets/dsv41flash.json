@@ -8,6 +8,7 @@
   },
   "benchMinutes": 20,
   "applyMinutes": 30,
+  "metricsSource": "terminal",
   "window": {
     "start": "21:00",
     "end": "24:00"

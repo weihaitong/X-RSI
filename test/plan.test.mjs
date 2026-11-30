@@ -119,8 +119,11 @@ test('plan freezes runtime profile fields (pods/benchMinutes/applyMinutes/llmRsi
   assert.equal(p.benchMinutes, 40);
   assert.equal(p.applyMinutes, 25);
   assert.equal(p.llmRsiYaml, 'config/targets/dsv41flash.yaml');
+  assert.equal(p.metricsSource, 'terminal');
   const p2 = await buildPlan({ ...base, profile: { ...prof, benchMinutes: 41 } });
   assert.notEqual(planDigest(p2), planDigest(p), 'benchMinutes change alters digest');
+  const p3 = await buildPlan({ ...base, profile: { ...prof, metricsSource: 'auto' } });
+  assert.notEqual(planDigest(p3), planDigest(p), 'metricsSource change alters digest');
 });
 
 test('approvePlan writes plan.json + plan.digest', async () => {

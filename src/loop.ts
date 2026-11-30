@@ -211,7 +211,7 @@ export async function runLoop(opts: {
       }
     }
     await wcall(['exec', beforeScript]);
-    const health = await call(['health']);
+    const health = await call(['health', '--source', plan.metricsSource]);
     if (health.exitCode !== 0) throw new LoopError('health check failed after restore');
   };
 
@@ -254,7 +254,7 @@ export async function runLoop(opts: {
         if (gate.exitCode !== 0) throw new LoopError(`gate loadgen refused (exit ${gate.exitCode})`);
 
         // 起始帧（与发压同窗，SOP 要求起止帧差）
-        const startMetrics = await call(['metrics', '--json']);
+        const startMetrics = await call(['metrics', '--json', '--source', plan.metricsSource]);
         await writeFile(join(roundDir, `${arm}.start.metrics.json`), startMetrics.stdout);
         if (side === 'prefill') {
           const r = await wcall([
@@ -280,7 +280,7 @@ export async function runLoop(opts: {
         await copyFile(join(armDir, `${armRunId}.bench.json`), join(roundDir, `${arm}.bench.json`));
 
         // 结束帧
-        const endMetrics = await call(['metrics', '--json']);
+        const endMetrics = await call(['metrics', '--json', '--source', plan.metricsSource]);
         await writeFile(join(roundDir, `${arm}.end.metrics.json`), endMetrics.stdout);
         if (side === 'prefill') {
           const r = await wcall([
