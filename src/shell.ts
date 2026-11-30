@@ -1,0 +1,91 @@
+// 子进程执行器：调用 llm-rsi 的 bin/llmrsi、bin/wbterm。
+// 每条命令落 receipt（命令原文 + env 键名列表 + exitCode + 起止时间），
+// 凭据值绝不落盘（只记键名）——Global Constraints。
+
+import { spawn } from 'node:child_process';
+import { mkdir, readdir, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { atomicWrite } from './state.ts';
+
+export type CliResult = {
+  exitCode: number | 'timeout';
+  stdout: string;
+  stderr: string;
+  truncated: boolean;
+  receiptPath: string;
+};
+
+export async function runCli(opts: {
+  bin: 'llmrsi' | 'wbterm';
+  args: string[];
+  runDir: string;
+  env?: Record<string, string>;
+  timeoutMs?: number;
+}): Promise<CliResult> {
+  const llmRsi = opts.env?.LLM_RSI ?? process.env.LLM_RSI;
+  if (!llmRsi) throw new Error('LLM_RSI is not set (llm-rsi repo path)');
+
+  const logsDir = join(opts.runDir, 'logs');
+  await mkdir(logsDir, { recursive: true });
+
+  const startedAt = new Date().toISOString();
+  const child = spawn(join(llmRsi, 'bin', opts.bin), opts.args, {
+    env: { ...process.env, ...opts.env },
+    shell: false,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+
+  let stdout = '';
+  let stderr = '';
+  child.stdout.on('data', (d: Buffer) => {
+    stdout += d.toString();
+  });
+  child.stderr.on('data', (d: Buffer) => {
+    stderr += d.toString();
+  });
+
+  const exitCode = await new Promise<number | 'timeout'>((resolve) => {
+    let timedOut = false;
+    const timer = opts.timeoutMs
+      ? setTimeout(() => {
+          timedOut = true;
+          child.kill('SIGKILL');
+        }, opts.timeoutMs)
+      : null;
+    child.on('close', (code) => {
+      if (timer) clearTimeout(timer);
+      resolve(timedOut ? 'timeout' : (code ?? 1));
+    });
+  });
+
+  let truncated = false;
+  try {
+    const parsed = JSON.parse(stdout);
+    truncated = parsed?.truncated === true;
+  } catch {
+    // 非 JSON stdout → 无 truncated 信号
+  }
+
+  const seq = (await readdir(logsDir)).filter((f) => f.endsWith('.receipt.json')).length;
+  await writeFile(join(logsDir, `${seq}-${opts.bin}.out`), stdout);
+  await writeFile(join(logsDir, `${seq}-${opts.bin}.err`), stderr);
+  const receiptPath = join(logsDir, `${seq}.receipt.json`);
+  await atomicWrite(
+    receiptPath,
+    `${JSON.stringify(
+      {
+        bin: opts.bin,
+        command: `${opts.bin} ${opts.args.join(' ')}`,
+        envKeys: Object.keys(opts.env ?? {}).sort(),
+        exitCode,
+        startedAt,
+        endedAt: new Date().toISOString(),
+        truncated,
+      },
+      null,
+      2,
+    )}\n`,
+  );
+
+  return { exitCode, stdout, stderr, truncated, receiptPath };
+}

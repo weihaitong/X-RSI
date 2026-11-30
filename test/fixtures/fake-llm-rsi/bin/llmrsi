@@ -1,0 +1,20 @@
+#!/usr/bin/env node
+// 测试替身：按 FAKE_LLMRSI_CASE 输出罐头响应；FAKE_LOG 存在时追加一行调用记录（JSON argv）。
+import { appendFileSync } from 'node:fs';
+const c = process.env.FAKE_LLMRSI_CASE ?? 'ok';
+if (process.env.FAKE_LOG) appendFileSync(process.env.FAKE_LOG, JSON.stringify(process.argv.slice(2)) + '\n');
+switch (c) {
+  case 'exit3':
+    process.exit(3);
+    break;
+  case 'truncated':
+    console.log(JSON.stringify({ truncated: true }));
+    process.exit(0);
+    break;
+  case 'hang':
+    setInterval(() => {}, 1000);
+    break;
+  default:
+    console.log(JSON.stringify({ ok: true }));
+    process.exit(0);
+}
