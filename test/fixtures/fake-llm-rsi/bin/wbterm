@@ -1,0 +1,6 @@
+#!/usr/bin/env node
+// 测试替身：wbterm 全子命令一律成功回显；FAKE_LOG 存在时追加调用记录。
+import { appendFileSync } from 'node:fs';
+if (process.env.FAKE_LOG) appendFileSync(process.env.FAKE_LOG, JSON.stringify(process.argv.slice(2)) + '\n');
+console.log('ok');
+process.exit(0);

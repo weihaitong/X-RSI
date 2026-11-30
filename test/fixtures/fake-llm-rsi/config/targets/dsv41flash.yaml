@@ -1,0 +1,10 @@
+# 测试替身：llm-rsi 靶机档案（仅 E-RSI 校验用三区段 + bundle 登记）
+tunable:
+  - --max-num-seqs
+  - --max-num-batched-tokens
+forbidden:
+  - --tensor-parallel-size
+verified_bad:
+  - 'prefill:--max-num-batched-tokens=16384'
+verified_good_refs:
+  - prefill_deepep_ht_trio: '--all2all-backend deepep_high_throughput ...'

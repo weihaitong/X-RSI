@@ -22,6 +22,8 @@ export type TargetProfile = {
   window?: { start: string; end: string };
   workload?: string;
   pods?: { prefill?: string; decode?: string };
+  /** 每臂压测窗口分钟数（窗口预算用），默认 20 */
+  benchMinutes?: number;
 };
 
 const repoRoot = resolve(dirname(import.meta.dirname));
