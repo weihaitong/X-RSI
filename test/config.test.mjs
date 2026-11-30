@@ -30,6 +30,7 @@ test('loadProfile loads sample and rejects unknown', () => {
   assert.equal(p.benchMinutes, 20);
   assert.equal(p.metricsSource, 'terminal');
   assert.deepEqual(p.emulatorExtraArgs, ['--multiplier', '1.55', '--agent']);
+  assert.equal(p.piModel, 'wizard-local/gpt-6-luna');
   assert.throws(() => loadProfile('no-such-target'));
 });
 

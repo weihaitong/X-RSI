@@ -41,6 +41,15 @@ test('json output parsed', async () => {
   assert.equal(r.sessionId, 's1');
 });
 
+test('model passed as --model flag', async () => {
+  const dir = freshRunDir();
+  const log = join(dir, 'pi-calls.log');
+  const opts = { ...baseOpts, cwd: dir, logDir: join(dir, 'pilog'), model: 'wizard-local/gpt-6-luna' };
+  await withEnv({ PATH: `${fakeBinDir}:${process.env.PATH}`, FAKE_PI_LOG: log }, () => runPi(opts));
+  const argv = JSON.parse(readFileSync(log, 'utf8').trim().split('\n')[0]);
+  assert.deepEqual(argv.slice(3, 7), ['--session-id', 's1', '--model', 'wizard-local/gpt-6-luna']);
+});
+
 test('markdown-fenced json output parsed', async () => {
   const r = await withEnv({ PATH: `${fakeBinDir}:${process.env.PATH}`, FAKE_PI_CASE: 'markdown' }, () => runPi(baseOpts));
   assert.equal(r.ok, true);

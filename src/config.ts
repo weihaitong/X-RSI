@@ -30,6 +30,8 @@ export type TargetProfile = {
   metricsSource?: 'gateway' | 'terminal' | 'auto';
   /** 注入渲染脚本 emulator 命令行的额外参数（与 11-28/29 实测口径对齐，如 --multiplier 1.55 --agent）。默认空 */
   emulatorExtraArgs?: string[];
+  /** Pi 模型（provider/model 或 model 模式），透传 --model；缺省用 Pi 默认模型 */
+  piModel?: string;
 };
 
 const repoRoot = resolve(dirname(import.meta.dirname));

@@ -27,6 +27,7 @@ export type Plan = {
   applyMinutes: number;
   metricsSource: 'gateway' | 'terminal' | 'auto';
   emulatorExtraArgs: string[];
+  piModel?: string;
   candidates: Candidate[];
   maxRounds: number;
   workloadPath: string;
@@ -136,6 +137,7 @@ export async function buildPlan(input: {
     applyMinutes: input.profile.applyMinutes ?? 30,
     metricsSource: input.profile.metricsSource ?? 'terminal',
     emulatorExtraArgs: input.profile.emulatorExtraArgs ?? [],
+    piModel: input.profile.piModel,
     candidates: input.candidates,
     maxRounds: input.maxRounds,
     workloadPath: input.workloadPath,

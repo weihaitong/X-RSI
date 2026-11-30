@@ -150,6 +150,7 @@ async function cmdPlan(target: string, piMode: boolean, candidatesFile: string |
   if (piMode) {
     const piRes = await runPi({
       sessionId: `ersi-plan-${runId}`,
+      model: profile.piModel,
       prompt: '读当前目录下的观测快照（observe/*.json），按系统提示输出候选清单 JSON。',
       systemPromptFile: join(repoRoot, 'src', 'prompts', 'plan.md'),
       cwd: runDir,

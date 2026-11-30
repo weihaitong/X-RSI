@@ -9,9 +9,14 @@
   "benchMinutes": 20,
   "applyMinutes": 30,
   "metricsSource": "terminal",
-  "emulatorExtraArgs": ["--multiplier", "1.55", "--agent"],
+  "emulatorExtraArgs": [
+    "--multiplier",
+    "1.55",
+    "--agent"
+  ],
   "window": {
     "start": "21:00",
     "end": "24:00"
-  }
+  },
+  "piModel": "wizard-local/gpt-6-luna"
 }

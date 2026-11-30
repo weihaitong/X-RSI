@@ -421,6 +421,7 @@ export async function runLoop(opts: {
           try {
             const piRes = await deps.pi({
               sessionId: `ersi-judge-${plan.runId}-${state.round}`,
+              model: plan.piModel,
               prompt: `读 ${roundDir} 下的 judge.json 与双臂 bench/metrics 产物，按系统提示写本轮评判叙述。`,
               systemPromptFile: join(repoRoot, 'src', 'prompts', 'judge.md'),
               cwd: roundDir,

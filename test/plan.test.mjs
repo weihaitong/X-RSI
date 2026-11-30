@@ -128,6 +128,10 @@ test('plan freezes runtime profile fields (pods/benchMinutes/applyMinutes/llmRsi
   const p4 = await buildPlan({ ...base, profile: { ...prof, emulatorExtraArgs: ['--multiplier', '1.55'] } });
   assert.deepEqual(p4.emulatorExtraArgs, ['--multiplier', '1.55']);
   assert.notEqual(planDigest(p4), planDigest(p), 'emulatorExtraArgs change alters digest');
+  assert.equal(p.piModel, undefined);
+  const p5 = await buildPlan({ ...base, profile: { ...prof, piModel: 'wizard-local/gpt-6-luna' } });
+  assert.equal(p5.piModel, 'wizard-local/gpt-6-luna');
+  assert.notEqual(planDigest(p5), planDigest(p), 'piModel change alters digest');
 });
 
 test('approvePlan writes plan.json + plan.digest', async () => {

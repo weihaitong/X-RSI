@@ -20,6 +20,7 @@ export async function runPi(opts: {
   cwd: string;
   timeoutMs: number;
   logDir: string;
+  model?: string;
 }): Promise<PiResult> {
   await mkdir(opts.logDir, { recursive: true });
   const logPath = join(opts.logDir, `pi-${opts.sessionId}.log`);
@@ -29,6 +30,7 @@ export async function runPi(opts: {
     'json',
     '--session-id',
     opts.sessionId,
+    ...(opts.model ? ['--model', opts.model] : []),
     '-t',
     'Read',
     '--append-system-prompt',
