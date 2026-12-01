@@ -27,6 +27,7 @@ ersi doctor                      # llm-rsi 路径 / pi / 档案 全 ok
 ## A. 恢复三件套（每次 EAS 冷启动后，~20 分钟）
 
 > 踩坑全集：llm-rsi `docs/findings/2026-11-30-baseline-verify.md`（十二条）。
+> E-RSI 闭环新增坑 #13–#22：llm-rsi `docs/findings/2026-12-01-ersi-baseline-loop-lessons.md`（双实例、wbterm 并发、回放等待、deadline、prom 采样、NAS 脚本预检、baseline 热身）。
 
 ```bash
 # A1. 人工：EAS 控制台「启动」test_dsv41flash_{prefill,decode,vllm_router}_99（不占卡的点 router 也行）
