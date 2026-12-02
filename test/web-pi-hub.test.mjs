@@ -58,7 +58,7 @@ test('ensureChat: full-agent toolset (builtins + ersi loop tools), sessionDir/cw
   const names = opts.customTools.map((t) => t.name);
   assert.deepEqual(
     names.filter((n) => n.startsWith('ersi_')),
-    ['ersi_plan', 'ersi_show_draft', 'ersi_draft_remove', 'ersi_draft_add', 'ersi_status', 'ersi_report', 'ersi_wbterm'],
+    ['ersi_plan', 'ersi_show_draft', 'ersi_draft_remove', 'ersi_draft_add', 'ersi_status', 'ersi_report', 'ersi_wbterm', 'ersi_workspace_browser', 'ersi_wbterm_auth'],
   );
   assert.equal(session, record.find((r) => r.session).session);
 });

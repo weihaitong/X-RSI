@@ -158,6 +158,23 @@ body {
   margin: 0 20px 16px;
   box-shadow: var(--shadow);
 }
+/* 工具过程折叠组 */
+.tool-group { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; box-shadow: var(--shadow); }
+.tool-group summary {
+  padding: 8px 12px;
+  cursor: pointer;
+  font-size: 13px;
+  color: var(--muted);
+  user-select: none;
+  list-style: none;
+}
+.tool-group summary::-webkit-details-marker { display: none; }
+.tool-group summary::before { content: '▸ '; color: var(--accent); }
+.tool-group[open] summary::before { content: '▾ '; }
+.tool-list { border-top: 1px solid var(--border); padding: 8px 12px; display: flex; flex-direction: column; gap: 6px; }
+.tool-item { font-size: 13px; }
+.tool-item .tool-result { color: var(--muted); margin-left: 6px; }
+
 /* 对话流中的情境操作卡片（批准/执行/续跑/报告） */
 .card-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
 .card-actions button {

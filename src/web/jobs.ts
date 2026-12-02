@@ -10,6 +10,7 @@ import { experimentsDir, readPlan } from '../ops.ts';
 import { loadState, type Phase } from '../state.ts';
 import { loadWebIndex, saveWebIndex, webDirs } from './webstate.ts';
 import { guardEnvFor } from './podguard.ts';
+import { wbtermEnvFor } from './workspace-browser.ts';
 
 const repoRoot = resolve(dirname(import.meta.dirname), '..');
 
@@ -75,8 +76,15 @@ export async function startJob(
 
   const args = opts.kind === 'run' ? ['run', '--plan', opts.runId, ...(opts.auto ? ['--auto'] : [])] : ['resume', opts.runId];
   const spawnImpl = opts.spawnImpl ?? spawn;
+  // job 内 wbterm 自动发现工作区浏览器（凭证同步后 attach）
+  const wbEnv = wbtermEnvFor();
   const child = spawnImpl(process.execPath, [join(repoRoot, 'src', 'cli.ts'), ...args], {
-    env: { ...process.env, LLM_RSI: llmRsi, ...guardEnv },
+    env: {
+      ...process.env,
+      LLM_RSI: llmRsi,
+      ...(wbEnv.LOOP_BROWSER_CDP_ENDPOINT ? { LOOP_BROWSER_CDP_ENDPOINT: wbEnv.LOOP_BROWSER_CDP_ENDPOINT } : {}),
+      ...guardEnv,
+    },
     detached: true,
     stdio: ['ignore', logFd, logFd],
   });

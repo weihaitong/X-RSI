@@ -86,11 +86,11 @@ console.log(JSON.stringify({ ok: true }));
   assert.ok(!calls.some((c) => JSON.stringify(c).includes('apply --danger')), 'dangerous command never executed');
 });
 
-test('ersiToolRegistry: seven tools with schemas and execute functions', () => {
+test('ersiToolRegistry: nine tools with schemas and execute functions', () => {
   const tools = ersiToolRegistry();
   assert.deepEqual(
     tools.map((t) => t.name),
-    ['ersi_plan', 'ersi_show_draft', 'ersi_draft_remove', 'ersi_draft_add', 'ersi_status', 'ersi_report', 'ersi_wbterm'],
+    ['ersi_plan', 'ersi_show_draft', 'ersi_draft_remove', 'ersi_draft_add', 'ersi_status', 'ersi_report', 'ersi_wbterm', 'ersi_workspace_browser', 'ersi_wbterm_auth'],
   );
   for (const t of tools) {
     assert.ok(t.description.length > 0, `${t.name} has description`);

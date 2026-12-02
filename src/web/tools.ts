@@ -13,6 +13,7 @@ import { experimentsDir, opsPlan, opsReport, opsStatus, readDraft } from '../ops
 import { parseYamlLists, validateCandidate, type Candidate } from '../plan.ts';
 import { atomicWrite } from '../state.ts';
 import { runCli } from '../shell.ts';
+import { openUrlInWorkspaceBrowser, wbtermEnvFor, workspaceBrowserStatus } from './workspace-browser.ts';
 
 // ---------------------------------------------------------------- draft 变换
 
@@ -70,9 +71,16 @@ function draftRunDir(runId: string): string {
   return join(experimentsDir(resolveLlmRsiPath()), runId);
 }
 
-/** 六个闭环工具；写文件只经 draft 变换，任何工具都不能碰 plan.json/approval.json。 */
-export function ersiToolRegistry(opts: { stateRoot?: string } = {}): ToolDefinition[] {
-  const { stateRoot } = opts;
+export type ToolDeps = {
+  fetchImpl?: typeof fetch;
+  spawnImpl?: typeof import('node:child_process')['spawn'];
+  chromeBin?: string;
+  stateFile?: string;
+};
+
+/** 闭环 + 工作区浏览器 + 凭证同步工具；写文件只经 draft 变换，任何工具都不能碰 plan.json/approval.json。 */
+export function ersiToolRegistry(opts: { stateRoot?: string; deps?: ToolDeps } = {}): ToolDefinition[] {
+  const { stateRoot, deps } = opts;
   return [
     defineTool({
       name: 'ersi_plan',
@@ -225,7 +233,7 @@ export function ersiToolRegistry(opts: { stateRoot?: string } = {}): ToolDefinit
           const llmRsi = resolveLlmRsiPath();
           const runDir = stateRoot ? join(stateRoot, 'web', 'chat-exec') : join('/tmp', 'ersi-chat-exec');
           await mkdir(runDir, { recursive: true });
-          const baseEnv = { LLM_RSI: llmRsi };
+          const baseEnv: Record<string, string> = { LLM_RSI: llmRsi, ...wbtermEnvFor(deps?.stateFile) };
           // 1) 身份探针：hostname 结果原样可见
           const probe = await runCli({ bin: 'wbterm', args: ['exec', 'hostname'], runDir, env: baseEnv, timeoutMs: 60_000 });
           const pod = probe.stdout.trim().split('\n')[0].trim();
@@ -240,6 +248,82 @@ export function ersiToolRegistry(opts: { stateRoot?: string } = {}): ToolDefinit
           return okResult(`pod: ${pod}\n---\n${out}`);
         } catch (e) {
           return errResult('ersi_wbterm failed', e);
+        }
+      },
+    }),
+    defineTool({
+      name: 'ersi_workspace_browser',
+      label: '工作区浏览器',
+      description:
+        '打开/查看「工作区浏览器」（CDP Chrome，wbterm 凭证同步的目标浏览器）。action=open 打开指定网址（浏览器未运行则拉起，专用 profile + CDP 端口）；action=status 查看运行状态与标签页列表。',
+      promptSnippet: 'Open a URL in the workspace browser (for wbterm credential sync)',
+      promptGuidelines: [
+        '人在环登录流：先用本工具打开登录页 → 请用户在该可见浏览器窗口完成登录（含 RAM 企业账号/MFA）→ 用户确认后调用 ersi_wbterm_auth sync 校验并同步 → ersi_wbterm_auth login <service> 签发 Workbench 会话。',
+        '绝不代填密码/令牌、绝不读取凭据字段、绝不回显 cookie 值、绝不 reload 已活的 Workbench 标签页（ticket 会轮换）。',
+      ],
+      parameters: Type.Object({
+        action: Type.Union([Type.Literal('open'), Type.Literal('status')]),
+        url: Type.Optional(Type.String()),
+        port: Type.Optional(Type.Number()),
+      }),
+      execute: async (_id, params) => {
+        try {
+          if (params.action === 'status') {
+            const st = await workspaceBrowserStatus({ port: params.port, ...(deps ?? {}) });
+            if (!st.running) return okResult(`工作区浏览器未运行（探测 ${st.cdpUrl} 失败）`);
+            const tabs = st.tabs.map((t) => `- ${t.title ?? '(untitled)'} ${t.url ?? ''}`).join('\n');
+            return okResult(`运行中 · ${st.cdpUrl}\n标签页：\n${tabs || '(无)'}`);
+          }
+          if (!params.url) return { content: [{ type: 'text' as const, text: 'ersi_workspace_browser open: url required' }], details: undefined, isError: true };
+          const res = await openUrlInWorkspaceBrowser({ url: params.url, port: params.port, ...(deps ?? {}) });
+          return okResult(
+            `已在工作区浏览器打开：${params.url}\ncdp: ${res.cdpUrl}${res.launched ? '\n（浏览器未运行，已拉起可见窗口）' : ''}\n` +
+              `请在弹出的浏览器窗口完成登录（RAM 企业账号/MFA），完成后调用 ersi_wbterm_auth sync。`,
+          );
+        } catch (e) {
+          return errResult('ersi_workspace_browser failed', e);
+        }
+      },
+    }),
+    defineTool({
+      name: 'ersi_wbterm_auth',
+      label: 'wbterm 凭证同步',
+      description:
+        'wbterm 浏览器侧凭证操作。action=sync 校验并同步工作区浏览器登录态（--json verdict：ok / console-without-workbench-ticket / no-console-cookies）；action=status 只读确认；action=login 为服务签发 Workbench 会话（需 service，可带 name/pod）。',
+      promptSnippet: 'Sync workspace-browser login state into wbterm',
+      promptGuidelines: [
+        '登录完成后 sync；verdict 为 no-console-cookies 说明浏览器尚未登录 → 请用户在浏览器窗口完成登录后再 sync。',
+        'sync 只校验/attach，不打印 cookie 值；login 必须在持有 accountSessionTicket 的同一浏览器上进行。',
+      ],
+      parameters: Type.Object({
+        action: Type.Union([Type.Literal('sync'), Type.Literal('status'), Type.Literal('login')]),
+        from: Type.Optional(Type.String()),
+        service: Type.Optional(Type.String()),
+        name: Type.Optional(Type.String()),
+        pod: Type.Optional(Type.String()),
+      }),
+      execute: async (_id, params) => {
+        try {
+          const runDir = stateRoot ? join(stateRoot, 'web', 'chat-exec') : join('/tmp', 'ersi-chat-exec');
+          await mkdir(runDir, { recursive: true });
+          const env: Record<string, string> = { ...wbtermEnvFor(deps?.stateFile) };
+          if (params.from) env.LOOP_BROWSER_CDP_ENDPOINT = params.from;
+          let args: string[];
+          if (params.action === 'sync') args = ['auth', 'sync', '--json', ...(params.from ? ['--from', params.from] : [])];
+          else if (params.action === 'status') args = ['auth', 'status', '--json'];
+          else if (params.action === 'login') {
+            if (!params.service) return { content: [{ type: 'text' as const, text: 'ersi_wbterm_auth login: service required' }], details: undefined, isError: true };
+            args = ['login', params.service, ...(params.name ? ['--name', params.name] : []), ...(params.pod ? ['--pod', params.pod] : [])];
+          } else {
+            return { content: [{ type: 'text' as const, text: 'ersi_wbterm_auth: invalid action' }], details: undefined, isError: true };
+          }
+          const r = await runCli({ bin: 'wbterm', args, runDir, env, timeoutMs: 180_000 });
+          const out = r.stdout || r.stderr;
+          if (r.exitCode === 0) return okResult(out);
+          if (r.exitCode === 1) return okResult(`exit 1（通常为尚未登录 no-console-cookies 或需重试）：\n${out}`);
+          return { content: [{ type: 'text' as const, text: `ersi_wbterm_auth failed (exit ${r.exitCode}):\n${out}` }], details: undefined, isError: true };
+        } catch (e) {
+          return errResult('ersi_wbterm_auth failed', e);
         }
       },
     }),

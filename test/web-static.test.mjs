@@ -140,6 +140,14 @@ test('dreamgrad command: launcher and package bin entry exist', () => {
   assert.equal(pkg.bin.dreamgrad, './bin/dreamgrad', 'package bin entry registered');
 });
 
+test('tool process collapse: tool events fold into a collapsible group, not per-call bubbles', () => {
+  const js = readFileSync(join(staticDir, 'chat.js'), 'utf8');
+  assert.ok(js.includes('<details'), 'native details element used for collapse');
+  assert.ok(js.includes('工具过程'), 'group summary label');
+  assert.ok(js.includes('toolGroup'), 'turn-grouped tool folding logic');
+  assert.ok(!js.includes("addBubble('tool'"), 'no standalone tool bubble rendering');
+});
+
 test('URL open intent: client intercepts http(s) URLs and opens browser, scheme-guarded', () => {
   const js = readFileSync(join(staticDir, 'chat.js'), 'utf8');
   assert.ok(js.includes("window.open(url, '_blank', 'noopener')"), 'opens in new tab');

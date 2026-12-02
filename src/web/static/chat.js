@@ -120,7 +120,43 @@ $('#new-chat').addEventListener('click', () => {
 
 const timeline = $('#timeline');
 
+// 工具过程折叠：turn 内连续工具事件收进一个 <details> 组（默认收起），不逐条刷屏
+let toolGroup = null;
+
+function resetToolGroup() {
+  toolGroup = null;
+}
+
+function addToolItem(payload, target = timeline) {
+  if (!toolGroup || toolGroup.target !== target) {
+    const details = el('details', 'tool-group');
+    const summary = el('summary');
+    details.appendChild(summary);
+    const list = el('div', 'tool-list');
+    details.appendChild(list);
+    target.appendChild(details);
+    toolGroup = { target, details, list, count: 0, last: '' };
+  }
+  const item = el('div', 'tool-item');
+  const name = payload.name ?? '';
+  if (payload.phase === 'start') {
+    item.innerHTML = `<span class="tag">${name}</span>`;
+  } else {
+    const text = (payload.text ?? '').slice(0, 400);
+    item.innerHTML = `<span class="tag">${name}</span><span class="tool-result">${md(text)}</span>`;
+  }
+  toolGroup.list.appendChild(item);
+  toolGroup.count += 1;
+  toolGroup.last = name;
+  toolGroup.details.querySelector('summary').textContent = `🛠 工具过程（${toolGroup.count} 步）· 最近：${toolGroup.last}`;
+  scrollBottom();
+}
+
 function addBubble(kind, payload, target = timeline) {
+  if (kind === 'tool') {
+    addToolItem(payload, target);
+    return null;
+  }
   const div = el('div', `msg ${kind}`);
   if (kind === 'assistant' && payload.delta && !payload.done) {
     const last = target.lastElementChild;
@@ -135,9 +171,6 @@ function addBubble(kind, payload, target = timeline) {
   else if (kind === 'assistant') {
     body.innerHTML = md(payload.delta ?? '');
     div.dataset.open = payload.done ? '0' : '1';
-  } else if (kind === 'tool') {
-    body.innerHTML = `<span class="tag">工具</span> ${md(`\`${payload.name}\``)}`;
-    div.dataset.open = '0';
   } else if (kind === 'system') {
     if (payload.error) {
       body.innerHTML = md(`**⚠ ${payload.error}**`);
@@ -256,6 +289,7 @@ async function send() {
   }
   state.streaming = true;
   $('#input').value = '';
+  resetToolGroup(); // 新用户消息 → 新工具组
   addBubble('user', { text });
 
   const res = await fetch('/api/chat/messages', {
@@ -332,6 +366,7 @@ async function openChat(chatId) {
 }
 
 function renderHistory(page) {
+  resetToolGroup();
   for (const ev of page.messages) addBubble(ev.kind, ev.payload);
   state.cursor = page.nextCursor;
 }
