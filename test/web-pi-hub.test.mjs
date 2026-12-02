@@ -45,7 +45,7 @@ function fakeBindings(record) {
   };
 }
 
-test('ensureChat pins sessionDir/cwd/noTools and registers only jail + ersi tools', async () => {
+test('ensureChat: full-agent toolset (builtins + ersi loop tools), sessionDir/cwd pinned', async () => {
   const root = mkdtempSync(join(tmpdir(), 'ersi-pihub-'));
   const record = [];
   const hub = createPiHub({ stateRoot: root, user: 'admin', bindings: fakeBindings(record) });
@@ -53,14 +53,13 @@ test('ensureChat pins sessionDir/cwd/noTools and registers only jail + ersi tool
   const [opts] = record;
   assert.equal(opts.sessionDir, join(root, 'web', 'pi-sessions', 'admin', 'chat-1'));
   assert.equal(opts.cwd, repoRoot);
-  assert.equal(opts.noTools, 'builtin', 'builtin read/bash/edit/write disabled');
+  // 全能力 Agent：内置工具全开 + ersi_* 模式（含 wbterm 安全包装）
+  assert.deepEqual(opts.tools, ['read', 'bash', 'edit', 'write', 'grep', 'find', 'ls', 'ersi_*']);
   const names = opts.customTools.map((t) => t.name);
-  assert.deepEqual(opts.tools, names, 'explicit allowlist pins exactly the 10 custom tools');
   assert.deepEqual(
     names.filter((n) => n.startsWith('ersi_')),
-    ['ersi_read', 'ersi_grep', 'ersi_find', 'ersi_ls', 'ersi_plan', 'ersi_show_draft', 'ersi_draft_remove', 'ersi_draft_add', 'ersi_status', 'ersi_report'],
+    ['ersi_plan', 'ersi_show_draft', 'ersi_draft_remove', 'ersi_draft_add', 'ersi_status', 'ersi_report', 'ersi_wbterm'],
   );
-  assert.ok(!names.includes('read') && !names.includes('bash') && !names.includes('edit') && !names.includes('write'));
   assert.equal(session, record.find((r) => r.session).session);
 });
 

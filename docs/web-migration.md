@@ -28,7 +28,7 @@ ersi web --host 0.0.0.0 --port 8899 --token <强随机token> --state-root <路�
 
 ## 安全须知
 
-- 所有变更端点（批准/执行/续跑）经浏览器 HMAC 人工门：模型侧无法自行签发；批准还带草稿内容绑定（渲染后草稿被改 → 409 强制重新确认）。
-- wbterm 操作前自动 pod 身份核对（铁律自动化）：不符即阻断并告警。
-- web 聊天模型无任何写类工具；读工具被限制在 E-RSI/llm-rsi/experiments 三个根内。
+- 所有变更端点（批准/执行/续跑）经浏览器 HMAC 人工门：模型侧无法自行签发；批准还带草稿内容绑定（渲染后草稿被改 → 409 强制重新确认）。模型即使有 bash 也无法伪造浏览器签发的 gate token；CLI 每轮 digest 复验兜底。
+- **全能力 Agent**：聊天模型拥有与用户终端同等的内置工具（read/bash/edit/write/grep/find/ls）——这是产品定位（通用智能助手），风险与本地 Pi 会话一致。远端命令优先经 `ersi_wbterm` 安全包装：每次 exec 前自动 hostname 核对 pod 身份（铁律自动化），给定 expectPod 时不符即阻断。
+- job 路径 podguard 照旧：job 内每次 wbterm 操作前自动身份核对，不符即阻断并告警。
 - `/mnt/data/eval_scripts` 生产目录禁读写照旧；远端操作一律 `/mnt/data/XRSI`。

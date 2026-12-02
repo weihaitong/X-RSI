@@ -5,7 +5,7 @@ import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { loadProfile } from '../src/config.ts';
-import { transformDraftRemove, transformDraftAdd, isPathAllowed, allowedRoots, jailedReadTools, ersiToolRegistry } from '../src/web/tools.ts';
+import { transformDraftRemove, transformDraftAdd, ersiToolRegistry } from '../src/web/tools.ts';
 
 const repoRoot = resolve(import.meta.dirname, '..');
 const fakeRoot = resolve(import.meta.dirname, 'fixtures/fake-llm-rsi');
@@ -42,38 +42,55 @@ test('transformDraftAdd appends ✅ line for valid candidate; rejects invalid an
   assert.equal(bad.md, md);
 });
 
-test('isPathAllowed rejects escapes, absolutes and tilde paths', () => {
-  process.env.ERSI_LLM_RSI = fakeRoot;
-  const roots = allowedRoots();
-  assert.ok(isPathAllowed(join(fakeRoot, 'experiments', 'x', 'a.json'), roots));
-  assert.ok(isPathAllowed(join(repoRoot, 'src', 'cli.ts'), roots));
-  assert.ok(!isPathAllowed('../../etc/passwd', roots));
-  assert.ok(!isPathAllowed('/etc/passwd', roots));
-  assert.ok(!isPathAllowed('~/.pi/agent/models.json', roots));
+test('ersi_wbterm: hostname precheck — match runs command, mismatch blocks, identity always visible', async () => {
+  // 专用 fake wbterm：hostname 输出 FAKE_HOSTNAME，其余命令回显 ok 并记录
+  const fake = mkdtempSync(join(tmpdir(), 'ersi-wbterm-'));
+  mkdirSync(join(fake, 'bin'), { recursive: true });
+  const { chmodSync } = await import('node:fs');
+  writeFileSync(
+    join(fake, 'bin', 'wbterm'),
+    `#!/usr/bin/env node
+import { appendFileSync } from 'node:fs';
+const args = process.argv.slice(2);
+if (process.env.FAKE_LOG) appendFileSync(process.env.FAKE_LOG, JSON.stringify(args) + '\\n');
+if (args[0] === 'exec' && args[1] === 'hostname') { console.log(process.env.FAKE_HOSTNAME ?? ''); process.exit(0); }
+console.log(JSON.stringify({ ok: true }));
+`,
+  );
+  chmodSync(join(fake, 'bin', 'wbterm'), 0o755);
+  const logFile = join(fake, 'calls.log');
+  process.env.ERSI_LLM_RSI = fake;
+  process.env.FAKE_LOG = logFile;
+  process.env.FAKE_HOSTNAME = 'test-pod-1';
+  const stateRoot = mkdtempSync(join(tmpdir(), 'ersi-wbterm-state-'));
+  const tools = ersiToolRegistry({ stateRoot });
+  const wb = tools.find((t) => t.name === 'ersi_wbterm');
+  // 1) 匹配：命令执行、pod 身份可见
+  const ok = await wb.execute('t1', { command: 'echo hi', expectPod: 'test-pod-1' }, undefined, undefined, undefined);
+  assert.ok(!ok.isError, JSON.stringify(ok.content));
+  assert.ok(JSON.stringify(ok.content).includes('test-pod-1'), 'pod identity visible in result');
+  // 2) 不匹配：阻断，真实命令不执行
+  process.env.FAKE_HOSTNAME = 'prod-pod';
+  const bad = await wb.execute('t2', { command: 'apply --danger', expectPod: 'test-pod-1' }, undefined, undefined, undefined);
+  assert.equal(bad.isError, true);
+  assert.ok(bad.content[0].text.includes('mismatch'));
+  // 3) 无 expectPod：仍执行并回显身份
+  process.env.FAKE_HOSTNAME = 'whatever-pod';
+  const noExpect = await wb.execute('t3', { command: 'echo loose' }, undefined, undefined, undefined);
+  assert.ok(!noExpect.isError);
+  assert.ok(JSON.stringify(noExpect.content).includes('whatever-pod'), 'identity visible even without expectation');
+  const calls = readFileSync(logFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  const hostnameCalls = calls.filter((c) => JSON.stringify(c) === JSON.stringify(['exec', 'hostname']));
+  // t1 匹配：工具探针 1 + runCli 层 guard 双保险 1；t2 阻断：探针 1；t3 无预期：探针 1 = 4
+  assert.equal(hostnameCalls.length, 4, 'hostname probed before every exec');
+  assert.ok(!calls.some((c) => JSON.stringify(c).includes('apply --danger')), 'dangerous command never executed');
 });
 
-test('jailedReadTools: four tools; execute rejects root-external path, allows root-internal read', async () => {
-  process.env.ERSI_LLM_RSI = fakeRoot;
-  const roots = allowedRoots();
-  const tools = jailedReadTools(roots);
-  assert.deepEqual(tools.map((t) => t.name), ['ersi_read', 'ersi_grep', 'ersi_find', 'ersi_ls']);
-  for (const t of tools) assert.ok(t.parameters, `${t.name} has schema`);
-  const read = tools.find((t) => t.name === 'ersi_read');
-  const denied = await read.execute('tc-1', { path: '/etc/passwd' }, undefined, undefined, undefined);
-  assert.equal(denied.isError, true);
-  assert.ok(JSON.stringify(denied.content).includes('path not allowed'));
-  const allowed = await read.execute('tc-2', { path: 'package.json' }, undefined, undefined, undefined);
-  assert.ok(!allowed.isError);
-  assert.ok(allowed.content[0].text.includes('"name"'), 'file content returned');
-  const tilde = await read.execute('tc-3', { path: '~/.pi/agent/models.json' }, undefined, undefined, undefined);
-  assert.equal(tilde.isError, true);
-});
-
-test('ersiToolRegistry: six tools with schemas and execute functions', () => {
+test('ersiToolRegistry: seven tools with schemas and execute functions', () => {
   const tools = ersiToolRegistry();
   assert.deepEqual(
     tools.map((t) => t.name),
-    ['ersi_plan', 'ersi_show_draft', 'ersi_draft_remove', 'ersi_draft_add', 'ersi_status', 'ersi_report'],
+    ['ersi_plan', 'ersi_show_draft', 'ersi_draft_remove', 'ersi_draft_add', 'ersi_status', 'ersi_report', 'ersi_wbterm'],
   );
   for (const t of tools) {
     assert.ok(t.description.length > 0, `${t.name} has description`);

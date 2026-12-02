@@ -1,26 +1,18 @@
-// 工具层：ersi_* 闭环工具注册表 + draft 行级变换 + jail 读工具。
-// jail 读工具：SDK 内置 read/grep/find/ls 的包装，路径限制在 allowedRoots() 之内，
-// 防聊天模型读到 ~/.pi/agent 凭据或其他无关文件。Pi 会话无任何写类内置工具。
+// 工具层：ersi_* 闭环工具注册表 + draft 行级变换。
+// DreamGrad 为全能力 Agent：内置工具（read/bash/edit/write/grep/find/ls）全开，
+// 本模块只提供 E-RSI 专属工具：闭环操作 + wbterm 安全包装（铁律自动化延伸到聊天侧）。
+// 安全底线不变：计划冻结/执行/续跑仍必须浏览器 HMAC 人工门，模型无法自行触发。
 
-import {
-  createFindToolDefinition,
-  createGrepToolDefinition,
-  createLsToolDefinition,
-  createReadToolDefinition,
-  defineTool,
-  type ToolDefinition,
-} from '@earendil-works/pi-coding-agent';
+import { defineTool, type ToolDefinition } from '@earendil-works/pi-coding-agent';
+import { mkdir } from 'node:fs/promises';
 import { readFileSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { join } from 'node:path';
 import { Type } from 'typebox';
 import { loadProfile, resolveLlmRsiPath } from '../config.ts';
 import { experimentsDir, opsPlan, opsReport, opsStatus, readDraft } from '../ops.ts';
 import { parseYamlLists, validateCandidate, type Candidate } from '../plan.ts';
 import { atomicWrite } from '../state.ts';
-import { join } from 'node:path';
-
-// tools.ts 位于 src/web/（import.meta.dirname = .../src/web），仓库根需上溯一级
-const repoRoot = resolve(dirname(import.meta.dirname), '..');
+import { runCli } from '../shell.ts';
 
 // ---------------------------------------------------------------- draft 变换
 
@@ -57,50 +49,6 @@ export function transformDraftAdd(
 
 export async function writeDraftMd(runDir: string, md: string): Promise<void> {
   await atomicWrite(join(runDir, 'candidates.draft.md'), md);
-}
-
-// ---------------------------------------------------------------- jail 读工具
-
-export function allowedRoots(): string[] {
-  const llmRsi = resolveLlmRsiPath();
-  return [repoRoot, llmRsi, experimentsDir(llmRsi)];
-}
-
-/** resolve 后必须落在某根目录内；`~` 前缀与根外路径一律拒绝。 */
-export function isPathAllowed(p: string, roots: string[], cwd: string = process.cwd()): boolean {
-  if (p.startsWith('~')) return false;
-  const abs = resolve(cwd, p);
-  return roots.some((r) => {
-    const root = resolve(r);
-    return abs === root || abs.startsWith(`${root}/`);
-  });
-}
-
-type AnyToolDef = ToolDefinition<any, any, any>;
-type ExecuteArgs = Parameters<AnyToolDef['execute']>;
-
-function jailTool(base: AnyToolDef, name: string, roots: string[]): AnyToolDef {
-  return defineTool({
-    ...base,
-    name,
-    execute: async (...args: ExecuteArgs) => {
-      const params = args[1] as { path?: string };
-      if (params?.path !== undefined && !isPathAllowed(params.path, roots, repoRoot)) {
-        return { content: [{ type: 'text', text: `path not allowed: ${params.path}` }], details: undefined, isError: true };
-      }
-      return base.execute(...args);
-    },
-  } as AnyToolDef);
-}
-
-/** 四个 jail 读工具（ersi_read/ersi_grep/ersi_find/ersi_ls），cwd 钉在 E-RSI 仓库根。 */
-export function jailedReadTools(roots: string[]): ToolDefinition[] {
-  return [
-    jailTool(createReadToolDefinition(repoRoot), 'ersi_read', roots),
-    jailTool(createGrepToolDefinition(repoRoot), 'ersi_grep', roots),
-    jailTool(createFindToolDefinition(repoRoot), 'ersi_find', roots),
-    jailTool(createLsToolDefinition(repoRoot), 'ersi_ls', roots),
-  ];
 }
 
 // ---------------------------------------------------------------- ersi 工具注册表
@@ -258,6 +206,40 @@ export function ersiToolRegistry(opts: { stateRoot?: string } = {}): ToolDefinit
           return okResult(JSON.stringify(r, null, 2));
         } catch (e) {
           return errResult('ersi_report failed', e);
+        }
+      },
+    }),
+    defineTool({
+      name: 'ersi_wbterm',
+      label: '远端命令（安全）',
+      description:
+        '通过 wbterm 在远端靶机执行单条命令。每次执行前自动 hostname 核对当前标签页 pod 身份（铁律自动化）；给定 expectPod 时身份不符将阻断执行。需要操作远端靶机时优先使用本工具而不是裸 bash 调 wbterm。',
+      promptSnippet: 'Run a remote command via wbterm with pod identity check',
+      parameters: Type.Object({
+        command: Type.String(),
+        expectPod: Type.Optional(Type.String()),
+        timeoutMs: Type.Optional(Type.Number()),
+      }),
+      execute: async (_id, params) => {
+        try {
+          const llmRsi = resolveLlmRsiPath();
+          const runDir = stateRoot ? join(stateRoot, 'web', 'chat-exec') : join('/tmp', 'ersi-chat-exec');
+          await mkdir(runDir, { recursive: true });
+          const baseEnv = { LLM_RSI: llmRsi };
+          // 1) 身份探针：hostname 结果原样可见
+          const probe = await runCli({ bin: 'wbterm', args: ['exec', 'hostname'], runDir, env: baseEnv, timeoutMs: 60_000 });
+          const pod = probe.stdout.trim().split('\n')[0].trim();
+          if (params.expectPod && pod !== params.expectPod) {
+            return { content: [{ type: 'text' as const, text: `pod identity mismatch: expected ${params.expectPod}, got ${pod} — aborted（铁律）` }], details: undefined, isError: true };
+          }
+          // 2) 真实执行；有 expectPod 时叠加 env 级 guard 双保险（runCli 内再次核对）
+          const env: Record<string, string> = { ...baseEnv };
+          if (params.expectPod) env.ERSI_POD_GUARD = JSON.stringify({ expected: params.expectPod });
+          const r = await runCli({ bin: 'wbterm', args: ['exec', params.command], runDir, env, timeoutMs: params.timeoutMs ?? 120_000 });
+          const out = r.exitCode === 0 ? r.stdout : `exit ${r.exitCode}\n${r.stderr}`;
+          return okResult(`pod: ${pod}\n---\n${out}`);
+        } catch (e) {
+          return errResult('ersi_wbterm failed', e);
         }
       },
     }),

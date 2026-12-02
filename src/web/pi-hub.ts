@@ -6,7 +6,7 @@
 import { createAgentSession, SessionManager } from '@earendil-works/pi-coding-agent';
 import { dirname, join, resolve } from 'node:path';
 import { appendChatEvent, type WebChatEvent } from './history.ts';
-import { allowedRoots, ersiToolRegistry, jailedReadTools } from './tools.ts';
+import { ersiToolRegistry } from './tools.ts';
 import { webDirs } from './webstate.ts';
 
 const repoRoot = resolve(dirname(import.meta.dirname), '..');
@@ -18,7 +18,7 @@ export type PiSessionLike = {
 };
 
 export type PiHubBindings = {
-  createSession(opts: { cwd: string; sessionDir: string; customTools: unknown[]; noTools: 'builtin'; tools: string[] }): Promise<PiSessionLike>;
+  createSession(opts: { cwd: string; sessionDir: string; customTools: unknown[]; tools: string[] }): Promise<PiSessionLike>;
 };
 
 export function defaultPiHubBindings(): PiHubBindings {
@@ -30,13 +30,15 @@ export function defaultPiHubBindings(): PiHubBindings {
         cwd: opts.cwd,
         sessionManager,
         customTools: opts.customTools as never[],
-        noTools: opts.noTools,
-        tools: opts.tools, // 显式白名单：仅 10 个自定义工具启用，扩展/MCP 工具不进入
+        tools: opts.tools, // 全能力 Agent：内置工具全开 + ersi_*（模式匹配）启用
       });
       return session as unknown as PiSessionLike;
     },
   };
 }
+
+/** DreamGrad 全能力工具面：内置 read/bash/edit/write/grep/find/ls + 全部 ersi_* 工具。 */
+export const FULL_AGENT_TOOLS = ['read', 'bash', 'edit', 'write', 'grep', 'find', 'ls', 'ersi_*'];
 
 type ChatState = {
   session: PiSessionLike | null;
@@ -126,13 +128,12 @@ export function createPiHub(opts: { stateRoot: string; user: string; bindings: P
     if (!st.session) {
       const dirs = await webDirs(stateRoot);
       const sessionDir = join(dirs.sessions, user, chatId);
-      const customTools = [...jailedReadTools(allowedRoots()), ...ersiToolRegistry({ stateRoot })];
+      const customTools = ersiToolRegistry({ stateRoot });
       const session = await bindings.createSession({
         cwd: repoRoot,
         sessionDir,
         customTools,
-        noTools: 'builtin',
-        tools: customTools.map((t) => t.name),
+        tools: FULL_AGENT_TOOLS,
       });
       const toolNames = new Map<string, string>();
       session.subscribe((event) => {
