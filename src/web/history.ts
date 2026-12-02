@@ -1,0 +1,90 @@
+// chat 事件日志与分页：每 chat 一个 JSONL（<状态根>/web/chats/<user>/<chatId>.jsonl），
+// 事件按 seq 自增；分页按 seq 倒序取页（limit + beforeId 游标）。
+// 聊天会话元数据（列表/标题）落 web index.json。
+
+import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { loadWebIndex, saveWebIndex, webDirs, type ChatMeta } from './webstate.ts';
+
+export type WebChatEvent = {
+  seq: number;
+  kind: 'user' | 'assistant' | 'tool' | 'card' | 'system';
+  payload: unknown;
+  at: string;
+};
+
+export type AppendableEvent = Omit<WebChatEvent, 'seq' | 'at'>;
+
+function chatFile(stateRoot: string, user: string, chatId: string): string {
+  return join(stateRoot, 'web', 'chats', user, `${chatId}.jsonl`);
+}
+
+/** 追加一条事件并返回自增 seq（seq 由文件行数推导，单进程同步追加保证无竞态）。 */
+export async function appendChatEvent(stateRoot: string, chatId: string, user: string, event: AppendableEvent): Promise<number> {
+  const dirs = await webDirs(stateRoot);
+  const userDir = join(dirs.chats, user);
+  await mkdirSync(userDir, { recursive: true });
+  const file = join(userDir, `${chatId}.jsonl`);
+  const seq = existsSync(file) ? readFileSync(file, 'utf8').split('\n').filter(Boolean).length + 1 : 1;
+  const record: WebChatEvent = { seq, kind: event.kind, payload: event.payload, at: new Date().toISOString() };
+  appendFileSync(file, `${JSON.stringify(record)}\n`);
+  return seq;
+}
+
+export type ChatPage = {
+  events: WebChatEvent[];
+  hasMore: boolean;
+  nextCursor: number | null;
+};
+
+/** 分页读：返回 seq < beforeId 的最新 limit 条（事件按 seq 升序），nextCursor 指向更早页。 */
+export async function readChatEvents(
+  stateRoot: string,
+  user: string,
+  chatId: string,
+  opts: { limit?: number; beforeId?: number },
+): Promise<ChatPage> {
+  const limit = opts.limit ?? 50;
+  const file = chatFile(stateRoot, user, chatId);
+  let events: WebChatEvent[] = [];
+  if (existsSync(file)) {
+    events = readFileSync(file, 'utf8')
+      .split('\n')
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as WebChatEvent);
+  }
+  const beforeId = opts.beforeId;
+  if (beforeId !== undefined) events = events.filter((e) => e.seq < beforeId);
+  const hasMore = events.length > limit;
+  const page = hasMore ? events.slice(events.length - limit) : events;
+  const nextCursor = hasMore ? page[0].seq : null;
+  return { events: page, hasMore, nextCursor };
+}
+
+/** 新建或更新 chat 元数据（title 仅在创建时给定；updatedAt 每次 bump）。 */
+export async function touchChat(
+  stateRoot: string,
+  user: string,
+  chatId: string,
+  opts: { title?: string; now?: string } = {},
+): Promise<void> {
+  const index = await loadWebIndex(stateRoot);
+  if (!index.users.includes(user)) index.users.push(user);
+  const now = opts.now ?? new Date().toISOString();
+  const existing = index.chats.find((c) => c.chatId === chatId && c.user === user);
+  if (existing) {
+    existing.updatedAt = now;
+    if (opts.title !== undefined) existing.title = opts.title;
+  } else {
+    const meta: ChatMeta = { chatId, user, title: opts.title ?? '新对话', createdAt: now, updatedAt: now };
+    index.chats.push(meta);
+  }
+  await saveWebIndex(stateRoot, index);
+}
+
+export async function listChats(stateRoot: string, user: string): Promise<ChatMeta[]> {
+  const index = await loadWebIndex(stateRoot);
+  return index.chats
+    .filter((c) => c.user === user)
+    .sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : -1));
+}
