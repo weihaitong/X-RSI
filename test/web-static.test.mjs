@@ -382,3 +382,18 @@ test('usage line: 用量 N tok · HH:MM rendered at bottom of final answer, from
   const css = readFileSync(join(staticDir, 'chat.css'), 'utf8');
   assert.ok(css.includes('.usage-line'), 'usage line styled');
 });
+
+test('session row menu: per-row ⋯ trigger, rename via prompt, in-menu delete confirm', () => {
+  const js = readFileSync(join(staticDir, 'chat.js'), 'utf8');
+  const html = readFileSync(join(staticDir, 'index.html'), 'utf8');
+  const css = readFileSync(join(staticDir, 'chat.css'), 'utf8');
+  assert.ok(js.includes('renderSessionList('), 'single list renderer shared by loadSessions/show-more');
+  assert.ok(js.includes('⋯'), 'menu trigger glyph');
+  assert.ok(js.includes("window.prompt(") && js.includes('/rename'), 'rename via prompt → rename endpoint');
+  assert.ok(js.includes("method: 'DELETE'"), 'delete via DELETE endpoint');
+  assert.ok(js.includes('确定删除这个会话？'), 'in-menu delete confirm');
+  assert.ok(js.includes('state.chatId === c.chatId'), 'active-chat branch (reset on delete / disable while streaming)');
+  assert.ok(js.includes('getBoundingClientRect') && js.includes('Math.min'), 'menu anchored to button rect, viewport-clamped');
+  assert.ok(html.includes('id="session-menu"'), 'shared popover menu element');
+  assert.ok(css.includes('session-menu') && css.includes('session-more'), 'menu + trigger styles');
+});

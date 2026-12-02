@@ -109,6 +109,53 @@ body {
   font-size: 13px;
 }
 .session:hover { background: var(--accent-soft); }
+/* 会话行 ⋯ 菜单按钮：hover 显现，不抢行点击 */
+.session { position: relative; }
+.session-title { display: block; padding-right: 26px; }
+#sidebar .session-more {
+  position: absolute;
+  right: 6px;
+  top: 50%;
+  transform: translateY(-50%);
+  opacity: 0;
+  font-size: 14px;
+  color: var(--muted);
+  padding: 2px 5px;
+  border-radius: 4px;
+}
+.session:hover .session-more, .session-more:focus-visible { opacity: 1; }
+#sidebar .session-more:hover { background: var(--accent-soft); }
+/* 共享 popover 菜单（fixed 定位 + 视口夹紧，外点/Escape/滚动关闭） */
+#session-menu {
+  position: fixed;
+  z-index: 50;
+  min-width: 168px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  box-shadow: var(--shadow);
+  padding: 4px;
+  display: flex;
+  flex-direction: column;
+}
+#session-menu button {
+  display: block;
+  width: 100%;
+  text-align: left;
+  padding: 7px 10px;
+  border: none;
+  background: none;
+  border-radius: 5px;
+  font-size: 13px;
+  cursor: pointer;
+  color: var(--text);
+}
+#session-menu button:hover { background: var(--accent-soft); }
+#session-menu button.is-danger { color: var(--danger); }
+#session-menu button:disabled { opacity: 0.45; cursor: default; background: none; }
+#session-menu .session-menu-confirm-text { padding: 7px 10px; font-size: 13px; color: var(--muted); }
+#session-menu .session-menu-confirm-actions { display: flex; gap: 6px; padding: 2px 6px 4px; }
+#session-menu .session-menu-confirm-actions button { width: auto; padding: 5px 10px; }
 #show-more { padding: 10px 12px; }
 
 #main {

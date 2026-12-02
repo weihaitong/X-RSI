@@ -94,16 +94,7 @@ $('#login-form').addEventListener('submit', async (e) => {
 async function loadSessions() {
   const { status, json } = await api('/api/chat/sessions');
   if (status !== 200) return;
-  const list = $('#session-list');
-  list.textContent = '';
-  const shown = json.slice(0, 10);
-  for (const c of shown) {
-    const li = el('li', 'session', c.title);
-    li.dataset.chatId = c.chatId;
-    li.dataset.createdAt = c.createdAt;
-    li.addEventListener('click', () => openChat(c.chatId, c.createdAt));
-    list.appendChild(li);
-  }
+  renderSessionList(json.slice(0, 10));
   if (json.length > 10) {
     const more = $('#show-more');
     more.classList.remove('hidden');
@@ -115,17 +106,123 @@ async function loadSessions() {
 
 $('#show-more').addEventListener('click', async () => {
   const { json } = await api('/api/chat/sessions');
-  const list = $('#session-list');
-  list.textContent = '';
-  for (const c of json) {
-    const li = el('li', 'session', c.title);
-    li.dataset.chatId = c.chatId;
-    li.dataset.createdAt = c.createdAt;
-    li.addEventListener('click', () => openChat(c.chatId, c.createdAt));
-    list.appendChild(li);
-  }
+  renderSessionList(json);
   $('#show-more').classList.add('hidden');
 });
+
+/** 渲染会话列表（loadSessions 前 10 与展开更多共用）；每行 = 标题 + ⋯ 菜单按钮（不抢行点击）。 */
+function renderSessionList(list) {
+  const ul = $('#session-list');
+  ul.textContent = '';
+  for (const c of list) {
+    const li = el('li', 'session');
+    li.dataset.chatId = c.chatId;
+    li.dataset.createdAt = c.createdAt;
+    li.appendChild(el('span', 'session-title', c.title));
+    const more = el('button', 'session-more', '⋯');
+    more.type = 'button';
+    more.title = '更多操作';
+    more.addEventListener('click', (e) => {
+      e.stopPropagation();
+      // 同一行的菜单再点一次 → 收起
+      if (sessionMenu.chat && sessionMenu.chat.chatId === c.chatId && !$('#session-menu').classList.contains('hidden')) {
+        closeSessionMenu();
+        return;
+      }
+      openSessionMenu(c, more);
+    });
+    li.appendChild(more);
+    li.addEventListener('click', () => openChat(c.chatId, c.createdAt));
+    ul.appendChild(li);
+  }
+}
+
+// ---------------------------------------------------------------- 会话行菜单
+// 共享 popover：⋯ 按钮定位（getBoundingClientRect + 视口夹紧）；
+// 外点/Escape/滚动关闭；编辑标题 prompt 改名；删除在菜单内二次确认；
+// 当前流式中的会话删除项禁用；删的是当前打开的会话 → 重置为新对话。
+
+let sessionMenu = { chat: null, confirming: false };
+
+function openSessionMenu(c, anchor) {
+  sessionMenu = { chat: c, confirming: false };
+  const menu = $('#session-menu');
+  renderSessionMenu();
+  menu.classList.remove('hidden');
+  const rect = anchor.getBoundingClientRect();
+  menu.style.left = `${Math.max(8, Math.min(rect.right - 176, window.innerWidth - 184))}px`;
+  menu.style.top = `${Math.min(rect.bottom + 5, window.innerHeight - 128)}px`;
+}
+
+function closeSessionMenu() {
+  sessionMenu = { chat: null, confirming: false };
+  $('#session-menu').classList.add('hidden');
+}
+
+function renderSessionMenu() {
+  const menu = $('#session-menu');
+  menu.textContent = '';
+  const c = sessionMenu.chat;
+  if (!c) return;
+  if (sessionMenu.confirming) {
+    menu.appendChild(el('div', 'session-menu-confirm-text', '确定删除这个会话？'));
+    const actions = el('div', 'session-menu-confirm-actions');
+    const del = el('button', 'is-danger', '删除');
+    del.addEventListener('click', () => void confirmDeleteChat(c));
+    const cancel = el('button', '', '取消');
+    cancel.addEventListener('click', closeSessionMenu);
+    actions.appendChild(del);
+    actions.appendChild(cancel);
+    menu.appendChild(actions);
+    return;
+  }
+  const rename = el('button', '', '编辑标题');
+  rename.addEventListener('click', async () => {
+    const title = window.prompt('会话名称', c.title || '');
+    closeSessionMenu();
+    if (title !== null && title.trim() && title.trim() !== c.title) {
+      const { status } = await api(`/api/chat/sessions/${c.chatId}/rename`, { method: 'POST', body: { title: title.trim() } });
+      if (status !== 200) return;
+      await loadSessions();
+    }
+  });
+  const del = el('button', 'is-danger', '删除会话');
+  // 流式中的会话不可删：JSONL 删掉后事件续写会产生孤儿文件
+  del.disabled = state.chatId === c.chatId && state.streaming;
+  del.title = del.disabled ? '对话进行中，无法删除' : '';
+  del.addEventListener('click', () => {
+    sessionMenu.confirming = true;
+    renderSessionMenu();
+  });
+  menu.appendChild(rename);
+  menu.appendChild(del);
+}
+
+async function confirmDeleteChat(c) {
+  const { status } = await api(`/api/chat/sessions/${c.chatId}`, { method: 'DELETE', body: {} });
+  closeSessionMenu();
+  if (status !== 200) return;
+  if (state.chatId === c.chatId) resetToNewChat();
+  await loadSessions();
+}
+
+document.addEventListener('mousedown', (e) => {
+  if (sessionMenu.chat && !$('#session-menu').contains(e.target)) closeSessionMenu();
+});
+window.addEventListener('scroll', () => {
+  if (sessionMenu.chat) closeSessionMenu();
+}, true);
+window.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') closeSessionMenu();
+});
+
+function resetToNewChat() {
+  state.chatId = null;
+  state.cursor = null;
+  $('#timeline').textContent = '';
+  $('#load-earlier').classList.add('hidden');
+  printTimeLine(nowHHMM());
+}
 
 function nowHHMM(iso) {
   const d = iso ? new Date(iso) : new Date();
@@ -140,13 +237,7 @@ function printTimeLine(text, prepend = false) {
   updateEmptyState();
 }
 
-$('#new-chat').addEventListener('click', () => {
-  state.chatId = null;
-  state.cursor = null;
-  $('#timeline').textContent = '';
-  $('#load-earlier').classList.add('hidden');
-  printTimeLine(nowHHMM());
-});
+$('#new-chat').addEventListener('click', resetToNewChat);
 
 // ---------------------------------------------------------------- 时间线渲染
 
