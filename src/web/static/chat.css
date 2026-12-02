@@ -196,15 +196,16 @@ body {
   white-space: pre-wrap;
 }
 
-/* 底部固定输入 */
+/* 底部固定输入：宣纸色长圆条 */
 #composer {
   flex-shrink: 0;
   display: flex;
-  gap: 8px;
-  background: var(--panel);
+  gap: 10px;
+  align-items: center;
+  background: var(--paper);
   border: 1px solid var(--border);
-  border-radius: 12px;
-  padding: 10px;
+  border-radius: 999px;
+  padding: 6px 8px 6px 18px;
   margin: 0 20px 16px;
   box-shadow: var(--shadow);
 }
@@ -250,24 +251,52 @@ body {
 #composer textarea {
   flex: 1;
   resize: none;
-  padding: 8px;
+  padding: 8px 0;
   background: transparent;
   border: none;
   outline: none;
   color: var(--text);
   font: inherit;
 }
-#composer button {
-  padding: 0 22px;
-  background: var(--accent);
-  color: #fff;
+#composer textarea:disabled { opacity: 0.55; cursor: not-allowed; }
+
+/* 发送按钮：圆形天青釉（#9CBFBA，与图标同釉），表面极淡冰裂纹 */
+#send {
+  width: 44px;
+  height: 44px;
+  flex-shrink: 0;
+  padding: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
   border: none;
-  border-radius: 8px;
-  font-weight: 600;
+  border-radius: 50%;
+  background: #9CBFBA;
   cursor: pointer;
+  position: relative;
+  overflow: hidden;
+  transition: background 0.18s ease, box-shadow 0.18s ease;
 }
-#composer button:hover { opacity: 0.92; }
-#composer textarea:disabled, #composer button:disabled { opacity: 0.55; cursor: not-allowed; }
+/* 冰裂纹：极淡的釉面裂纹纹理 */
+#send::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='60' height='60'%3E%3Cg stroke='%23ffffff' stroke-width='0.5' fill='none' opacity='0.75'%3E%3Cpath d='M8 0 L12 14 L6 18 L18 22 L14 40 L26 36 L30 60'/%3E%3Cpath d='M40 0 L36 12 L46 18 L40 34 L52 40 L48 60'/%3E%3Cpath d='M0 30 L10 34 L4 46 L16 50'/%3E%3C/g%3E%3C/svg%3E");
+  background-size: 60px 60px;
+  opacity: 0.07;
+  pointer-events: none;
+}
+#send svg { width: 22px; height: 22px; }
+#send:hover:not(:disabled) {
+  background: #89AEAA; /* 釉色加深 */
+  box-shadow: 0 0 0 3px rgba(156, 191, 186, 0.35), 0 2px 10px rgba(44, 84, 80, 0.25); /* 浅青光晕 */
+}
+#send:disabled {
+  background: #DEE9E7; /* 输入为空：釉色很淡 */
+  cursor: not-allowed;
+  box-shadow: none;
+}
 @keyframes pulse {
   0%, 100% { opacity: 0.4; }
   50% { opacity: 1; }

@@ -199,6 +199,30 @@ test('empty chat state: large hero logo (~1/5 of area) + vision shown in new con
   assert.ok(js.includes('updateEmptyState('), 'empty state toggled by message flow');
 });
 
+test('send button: circular celadon glaze (#9CBFBA), crackle texture, ink-teal arc icon with start dot', () => {
+  const html = readFileSync(join(staticDir, 'index.html'), 'utf8');
+  const css = readFileSync(join(staticDir, 'chat.css'), 'utf8');
+  assert.ok(html.indexOf('<svg') > html.indexOf('id="send"'), 'icon svg inside send button');
+  assert.ok(html.includes('M4 16'), 'arc starts at the gradient-descent dot point');
+  assert.ok(html.includes('#2E4B49'), 'ink-teal (墨青) icon color');
+  assert.ok(/#send\s*\{[^}]*background:\s*#9CBFBA/s.test(css), 'celadon glaze base');
+  assert.ok(/#send\s*\{[^}]*border-radius:\s*50%/s.test(css), 'circular button');
+  assert.ok(css.includes('#send::before') && css.includes('data:image/svg'), 'subtle crackle glaze texture');
+  assert.ok(/#send:hover[^{]*\{[^}]*box-shadow/s.test(css), 'hover glow ring');
+  assert.ok(/#send:disabled[^{]*\{[^}]*#DEE9E7/s.test(css), 'very pale glaze when empty/disabled');
+});
+
+test('composer: rice-paper pill input with DreamGrad placeholder; send disabled when input empty', () => {
+  const html = readFileSync(join(staticDir, 'index.html'), 'utf8');
+  const css = readFileSync(join(staticDir, 'chat.css'), 'utf8');
+  const js = readFileSync(join(staticDir, 'chat.js'), 'utf8');
+  assert.ok(html.includes('说出你的梦想……'), 'placeholder text');
+  assert.ok(/#composer\s*\{[^}]*var\(--paper\)/s.test(css), 'composer uses rice-paper background');
+  assert.ok(/#composer\s*\{[^}]*border-radius:\s*999px/s.test(css), 'pill shape');
+  assert.ok(js.includes('updateSendState('), 'send state tied to input');
+  assert.ok(js.includes("value.trim() === ''"), 'empty input → disabled');
+});
+
 test('sidebar: rice-paper background and collapsible history', () => {
   const css = readFileSync(join(staticDir, 'chat.css'), 'utf8');
   const html = readFileSync(join(staticDir, 'index.html'), 'utf8');

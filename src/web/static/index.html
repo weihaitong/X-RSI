@@ -48,8 +48,15 @@
       </div>
 
       <div id="composer">
-        <textarea id="input" rows="2" placeholder="说点什么：提计划、改草稿、看状态……"></textarea>
-        <button id="send">发送</button>
+        <textarea id="input" rows="2" placeholder="说出你的梦想……"></textarea>
+        <button id="send" title="发送" disabled>
+          <svg viewBox="0 0 20 20" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+            <!-- 一落一起：起点小圆点（梯度下降的谷底点）→ 墨青弧线向右上飞出，末端小箭头 -->
+            <circle cx="4" cy="16" r="1.6" fill="#2E4B49" />
+            <path d="M4 16 C 6 12, 12 6, 16.5 3.5" stroke="#2E4B49" stroke-width="1.7" stroke-linecap="round" />
+            <path d="M12.6 4.2 L16.6 3.4 L15.8 7.4" stroke="#2E4B49" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+        </button>
       </div>
     </main>
   </div>

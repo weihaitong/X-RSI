@@ -47,11 +47,16 @@ const state = {
   busy: false,
 };
 
+/** 发送按钮可用性 = 非运行中 且 输入非空（空输入时釉色很淡、不可点）。 */
+function updateSendState() {
+  $('#send').disabled = state.streaming || $('#input').value.trim() === '';
+}
+
 /** 运行中状态：锁输入框、展示区顶部显示「正在思考…」、工具组「进行中」标记随 streaming 联动。 */
 function setStreaming(on) {
   state.streaming = on;
   $('#input').disabled = on;
-  $('#send').disabled = on;
+  updateSendState();
   $('#thinking-indicator').classList.toggle('hidden', !on);
   updateEmptyState();
   if (!on && toolGroup) {
@@ -361,6 +366,7 @@ async function send() {
   if (!text || state.streaming) return;
   if (await maybeOpenUrl(text)) {
     $('#input').value = '';
+    updateSendState();
     return;
   }
   setStreaming(true);
@@ -422,6 +428,7 @@ async function send() {
   await loadSessions();
 }
 
+$('#input').addEventListener('input', updateSendState);
 $('#send').addEventListener('click', send);
 $('#input').addEventListener('keydown', (e) => {
   if (e.key === 'Enter' && !e.shiftKey) {
