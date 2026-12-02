@@ -178,6 +178,16 @@ body {
 .body pre { background: var(--bg); padding: 8px; border-radius: 8px; overflow-x: auto; }
 .body code { font-family: ui-monospace, Menlo, monospace; font-size: 13px; }
 .body p { margin: 4px 0; }
+/* 宽表格在气泡内横向滚动，不溢出面板 */
+.body table { display: block; overflow-x: auto; border-collapse: collapse; max-width: 100%; }
+.body th, .body td { border: 1px solid var(--border); padding: 4px 10px; white-space: nowrap; }
+.body th { background: var(--bg); }
+
+/* 滚动条常显：macOS 覆盖式滚动条默认不可见，长内容必须能看出可滚动 */
+*::-webkit-scrollbar { width: 8px; height: 8px; }
+*::-webkit-scrollbar-thumb { background: var(--border); border-radius: 4px; }
+*::-webkit-scrollbar-thumb:hover { background: var(--muted); }
+*::-webkit-scrollbar-track { background: transparent; }
 
 /* 卡片 */
 .card { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; box-shadow: var(--shadow); }
@@ -247,8 +257,8 @@ body {
   font-size: 12px;
   white-space: pre-wrap;
   word-break: break-all;
-  max-height: 260px;
-  overflow-y: auto;
+  max-height: none; /* 不封顶：详情全部可见，页面整体纵向滚动 */
+  overflow-x: auto;
   margin: 0;
 }
 

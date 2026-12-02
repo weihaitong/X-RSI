@@ -318,7 +318,11 @@ function addBubble(kind, payload, target = timeline) {
   if (kind === 'assistant' && payload.delta && !payload.done) {
     const last = target.lastElementChild;
     if (last && last.classList.contains('assistant') && last.dataset.open === '1') {
-      last.querySelector('.body').innerHTML += md(payload.delta);
+      // 流式安全：按原始 markdown 累积后整段重渲染——分片单独解析会切断表格/代码块
+      const bodyEl = last.querySelector('.body');
+      const raw = (last._raw ?? '') + payload.delta;
+      last._raw = raw;
+      bodyEl.innerHTML = md(raw);
       scrollBottom();
       return;
     }
@@ -326,7 +330,8 @@ function addBubble(kind, payload, target = timeline) {
   const body = el('div', 'body');
   if (kind === 'user') body.textContent = payload.text;
   else if (kind === 'assistant') {
-    body.innerHTML = md(payload.delta ?? '');
+    div._raw = payload.delta ?? '';
+    body.innerHTML = md(div._raw);
     div.dataset.open = payload.done ? '0' : '1';
   } else if (kind === 'system') {
     if (payload.error) {

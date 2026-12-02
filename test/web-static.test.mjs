@@ -199,6 +199,19 @@ test('new session prints a time line at the top of the display area', () => {
   assert.ok(js.includes('padStart(2, \'0\')') || js.includes("padStart(2,'0')"), 'HH:MM formatting');
 });
 
+test('stream-safe markdown: raw text accumulated, whole body re-rendered per delta (no chunk parsing)', () => {
+  const js = readFileSync(join(staticDir, 'chat.js'), 'utf8');
+  assert.ok(js.includes('_raw'), 'raw markdown accumulation');
+  assert.ok(!js.includes('innerHTML += md('), 'no per-chunk markdown parsing (breaks tables/code fences)');
+});
+
+test('no hidden overflow: always-visible scrollbars, wide tables scroll horizontally, step details uncapped', () => {
+  const css = readFileSync(join(staticDir, 'chat.css'), 'utf8');
+  assert.ok(css.includes('::-webkit-scrollbar'), 'visible scrollbar styling');
+  assert.ok(/\.body table\s*\{[^}]*overflow-x:\s*auto/s.test(css), 'tables scroll horizontally inside bubble');
+  assert.ok(/\.step-section-content\s*\{[^}]*max-height:\s*none/s.test(css), 'step detail content not height-capped');
+});
+
 test('brand: DreamGrad logo icon and vision slogan', () => {
   const html = readFileSync(join(staticDir, 'index.html'), 'utf8');
   assert.ok(existsSync(join(staticDir, 'logo.png')), 'logo file present');
