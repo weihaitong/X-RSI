@@ -1,5 +1,6 @@
 // E-RSI Web 操作台前端：chat 时间线 + 工具卡 + 批准流（内容绑定）+ job 进度卡。
 // 无框架无构建：原生 ES module；markdown 用 vendored marked + DOMPurify（XSS 消毒）。
+import { formatDuration, formatTokens } from './fmt.js';
 /* global marked, DOMPurify */
 
 const $ = (sel) => document.querySelector(sel);
@@ -158,8 +159,8 @@ function updateEmptyState() {
 }
 
 // 工具过程（参照工作台形态）：turn 内思考与命令步骤收进「执行了命令」折叠组，
-// 组头「执行了命令」、turn 结束收尾「已完成 · 用时 Ns」；
-// 每步摘要 = 图标 + 动作标签 + 人话描述（原始命令/输出只进展开区）；思考为独立 💭 条目
+// 运行中自动展开（当前命令持续可见）；turn 完成后收拢为一行「已完成，用时 X」，
+// 点击 > 箭头再展开看过程。每步摘要 = 图标 + 动作标签 + 人话描述；思考为独立 💭 条目
 let toolGroup = null;
 const toolInFlight = new Map(); // toolCallId → step
 let currentInFlight = null; // 最近一个未完成的 step
@@ -283,7 +284,8 @@ function ensureToolGroup(target = timeline) {
     const details = el('details', 'tool-group');
     const summary = el('summary');
     const head = el('span', 'tool-group-head');
-    head.appendChild(el('span', 'tool-group-label', '执行了命令'));
+    const label = el('span', 'tool-group-label', '执行了命令');
+    head.appendChild(label);
     const expand = el('span', 'link expand-all', '展开全部');
     expand.addEventListener('click', (e) => {
       e.preventDefault();
@@ -299,29 +301,43 @@ function ensureToolGroup(target = timeline) {
     const list = el('div', 'tool-list');
     details.appendChild(list);
     target.appendChild(details);
-    toolGroup = { target, details, list, lastThink: null };
+    toolGroup = { target, details, list, lastThink: null, label };
   }
   return toolGroup;
 }
 
-function resetToolGroup() {
+function resetToolGroup(atMs) {
   toolGroup = null;
   toolInFlight.clear();
   currentInFlight = null;
   pendingThinking = '';
   anyToolStarted = false;
-  turnStartedAt = Date.now();
+  turnStartedAt = Number.isFinite(atMs) ? atMs : Date.now();
   turnDone = false;
 }
 
-/** turn 结束收尾：组后追加「已完成 · 用时 Ns」。 */
-function finishTurn() {
+/** turn 结束收尾：完成后收拢过程为一行「已完成，用时 X」（点击 > 展开）；
+    有 token 用量时在末尾追加用量行；无工具轮次保留普通收尾行。 */
+function finishTurn(payload = {}, target = timeline, at) {
   if (turnDone) return;
   turnDone = true;
-  const secs = Math.max(1, Math.round((Date.now() - turnStartedAt) / 1000));
-  timeline.appendChild(el('div', 'turn-footer', `已完成 · 用时 ${secs}s`));
+  const endMs = at ? Date.parse(at) : Date.now();
+  const secs = Math.max(1, Math.round(((Number.isFinite(endMs) ? endMs : Date.now()) - turnStartedAt) / 1000));
+  const label = `已完成，用时 ${formatDuration(secs)}`;
+  if (anyToolStarted && toolGroup && toolGroup.target === target) {
+    toolGroup.details.open = false; // 收拢隐藏思考与行动过程
+    toolGroup.label.textContent = label;
+  } else {
+    target.appendChild(el('div', 'turn-footer', label));
+  }
+  if (payload.tokens) target.appendChild(usageLine(payload.tokens, at));
   updateEmptyState();
   scrollBottom();
+}
+
+/** 用量行：本轮 token 总量 + 完成时间（最终结论最下方）。 */
+function usageLine(tokens, at) {
+  return el('div', 'usage-line', `用量 ${formatTokens(tokens)} tok · ${nowHHMM(at)}`);
 }
 
 function addToolItem(payload, target = timeline) {
@@ -336,6 +352,7 @@ function addToolItem(payload, target = timeline) {
     const argsText = JSON.stringify(payload.args ?? {}, null, 2);
     const step = createStep(name, payload);
     stepSection(step.body, '入参', argsText.length > 4096 ? `${argsText.slice(0, 4096)}\n…(截断)` : argsText);
+    if (!anyToolStarted) group.details.open = true; // 运行中自动展开：当前命令持续可见
     group.list.appendChild(step.details);
     group.lastThink = null; // 思考与下一步骤交替
     const id = payload.toolCallId ?? `t-${Date.now()}`;
@@ -369,8 +386,11 @@ function addBubble(kind, payload, target = timeline, at) {
     addToolItem(payload, target);
     return null;
   }
-  // done 事件（空 delta）不渲染空气泡：历史页会重放它，只用于标记回合结束
-  if (kind === 'assistant' && payload.done && !payload.delta) return null;
+  // done 事件：不渲染气泡，只做回合收尾（收拢过程 + 用量行）；历史页会重放它
+  if (kind === 'assistant' && payload.done) {
+    finishTurn(payload, target, at);
+    return null;
+  }
   const div = el('div', `msg ${kind}`);
   if (kind === 'assistant' && payload.delta && !payload.done) {
     const last = target.lastElementChild;
@@ -389,6 +409,7 @@ function addBubble(kind, payload, target = timeline, at) {
   }
   const body = el('div', 'body');
   if (kind === 'user') {
+    resetToolGroup(at ? Date.parse(at) : undefined); // 每轮独立过程组（历史页同样生效）
     div.appendChild(el('div', 'msg-meta', `${nowHHMM(at)}（你）`));
     body.textContent = payload.text;
   } else if (kind === 'assistant') {
@@ -661,8 +682,7 @@ async function send() {
   setStreaming(true);
   $('#input').value = '';
   state.lastUserText = text; // 供「重试」按钮原样重发
-  resetToolGroup(); // 新用户消息 → 新工具组
-  addBubble('user', { text });
+  addBubble('user', { text }); // 内部重置本轮工具组状态
   showThinkingInline(); // 思考提示紧跟用户输入下方
 
   const res = await fetch('/api/chat/messages', {
@@ -714,7 +734,7 @@ async function send() {
           addBubble('assistant', { delta: pendingThinking });
           pendingThinking = '';
         }
-        finishTurn();
+        finishTurn(payload, timeline);
       } else {
         addBubble(kind, payload);
       }

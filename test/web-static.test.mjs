@@ -209,7 +209,7 @@ test('stream-safe markdown: raw text accumulated, whole body re-rendered per del
 test('reference-style process display: 执行了命令 header, 已完成 footer, icon + smart description', () => {
   const js = readFileSync(join(staticDir, 'chat.js'), 'utf8');
   assert.ok(js.includes('执行了命令'), 'group header text');
-  assert.ok(js.includes('已完成 · 用时'), 'turn completion footer with duration');
+  assert.ok(js.includes('已完成，用时'), 'turn completion footer with duration');
   assert.ok(js.includes('describeCommand('), 'smart command description');
   assert.ok(js.includes('列出'), 'ls → 列出 template');
   assert.ok(js.includes('💭'), 'thinking icon');
@@ -341,11 +341,44 @@ test('choice cards: choices fenced JSON renders clickable options, falls back to
 
 test('history: empty done event renders no empty bubble', () => {
   const js = readFileSync(join(staticDir, 'chat.js'), 'utf8');
-  assert.ok(js.includes('不渲染空气泡'), 'empty done guard present');
+  assert.ok(js.includes('不渲染气泡'), 'empty done guard present');
 });
 
 test('chat.js parses as an ES module (syntax error = blank page guard)', () => {
   const src = readFileSync(join(staticDir, 'chat.js'), 'utf8');
   const r = spawnSync(process.execPath, ['--check', '--input-type=module'], { input: src, encoding: 'utf8' });
   assert.equal(r.status, 0, `chat.js syntax error:\n${r.stderr}`);
+});
+
+test('fmt.js: duration 分+秒 format and token K rounding (harness style)', async () => {
+  const { formatDuration, formatTokens } = await import('../src/web/static/fmt.js');
+  assert.equal(formatDuration(86), '1分26秒');
+  assert.equal(formatDuration(59), '59s');
+  assert.equal(formatDuration(120), '2分');
+  assert.equal(formatDuration(61), '1分1秒');
+  assert.equal(formatTokens(149234), '149K');
+  assert.equal(formatTokens(999), '999');
+});
+
+test('harness process display: auto-open while running, auto-collapse to 已完成，用时 line on completion', () => {
+  const js = readFileSync(join(staticDir, 'chat.js'), 'utf8');
+  assert.ok(js.includes('details.open = true'), 'process auto-opens on first tool of turn');
+  assert.ok(js.includes('details.open = false'), 'process force-collapses on completion');
+  assert.ok(js.includes('formatDuration('), 'duration formatted 分+秒');
+  assert.ok(js.includes("import { formatDuration"), 'fmt helpers imported as module');
+  const css = readFileSync(join(staticDir, 'chat.css'), 'utf8');
+  assert.ok(/\.tool-group\s*\{[^}]*background:\s*none/s.test(css), 'tool group flat (no card background)');
+  assert.ok(/\.tool-group\s*\{[^}]*border:\s*none/s.test(css), 'tool group flat (no card border)');
+  assert.ok(/\.tool-group\s*\{[^}]*box-shadow:\s*none/s.test(css), 'tool group flat (no card shadow)');
+  assert.ok(css.includes('.tool-group:not([open]) .expand-all'), 'expand-all link only visible when open');
+});
+
+test('usage line: 用量 N tok · HH:MM rendered at bottom of final answer, from done payload tokens', () => {
+  const js = readFileSync(join(staticDir, 'chat.js'), 'utf8');
+  assert.ok(js.includes('用量'), 'usage label');
+  assert.ok(js.includes('formatTokens('), 'token K rounding');
+  assert.ok(js.includes('payload.tokens'), 'tokens read from done payload');
+  assert.ok(js.includes('usage-line'), 'usage line element');
+  const css = readFileSync(join(staticDir, 'chat.css'), 'utf8');
+  assert.ok(css.includes('.usage-line'), 'usage line styled');
 });

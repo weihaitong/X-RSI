@@ -191,6 +191,24 @@ test('network-error hint: DNS/connection failures get a network diagnosis line',
   assert.ok(err.payload.error.includes('网络/DNS'), 'network diagnosis surfaced for ENOTFOUND');
 });
 
+test('turn tokens: message_end usage totalTokens summed into done payload', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'ersi-pihub-8-'));
+  const record = [];
+  const hub = createPiHub({ stateRoot: root, user: 'admin', bindings: fakeBindings(record) });
+  const session = await hub.ensureChat('chat-1');
+  session.prompt = async () => {
+    session.emit({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'ok' } });
+    session.emit({ type: 'message_end', message: { role: 'assistant', content: [], stopReason: 'end_turn', usage: { totalTokens: 4211 } } });
+    session.emit({ type: 'message_end', message: { role: 'assistant', content: [], stopReason: 'end_turn', usage: { totalTokens: 4995 } } });
+    session.emit({ type: 'agent_settled' });
+  };
+  const events = [];
+  for await (const ev of hub.prompt('chat-1', 'hello')) events.push(ev);
+  const done = events.filter((e) => e.kind === 'assistant' && e.payload.done);
+  assert.equal(done.length, 1, 'single done event');
+  assert.equal(done[0].payload.tokens, 9206, 'usage summed across requests');
+});
+
 test('ERSI_CHAT_GUIDE anti-wandering rules: wbterm path known, no playwright scripts, no blind retries', () => {
   assert.ok(ERSI_CHAT_GUIDE.includes('$LLM_RSI/bin/wbterm'), 'wbterm location stated');
   assert.ok(ERSI_CHAT_GUIDE.includes('不要用 which/find'), 'no binary hunting');

@@ -83,8 +83,8 @@ type ChatState = {
   done: boolean;
   /** 串行化落盘（保证调用序 = 文件序 = seq 序） */
   enqueueChain: Promise<void>;
-  /** 本轮统计：文本量/工具数/错误次数/首个错误原因/模型（settle 时空轮检测用） */
-  turn: { text: number; tools: number; errors: number; firstError: string; modelId: string };
+  /** 本轮统计：文本量/工具数/错误次数/首个错误原因/模型/token 用量（settle 时空轮检测与用量行用） */
+  turn: { text: number; tools: number; errors: number; firstError: string; modelId: string; tokens: number };
 };
 
 export type PiHub = {
@@ -94,7 +94,7 @@ export type PiHub = {
 };
 
 /** SDK 事件 → 聊天事件投影；不识别的事件返回 null（前端忽略未知 kind 的扩展性原则）。 */
-function project(event: unknown, toolNames: Map<string, string>): WebChatEvent | null {
+function project(event: unknown, toolNames: Map<string, string>, turnTokens: number): WebChatEvent | null {
   const e = event as {
     type: string;
     assistantMessageEvent?: { type: string; delta?: string };
@@ -134,9 +134,10 @@ function project(event: unknown, toolNames: Map<string, string>): WebChatEvent |
     // input 为工具实参（含 runId 等），name 由 start 事件映射回填，供前端意图卡片定位操作对象
     return { seq: 0, kind: 'tool', payload: { phase: 'result', toolCallId: e.toolCallId, name, text, input: e.input }, at };
   }
-  // 完成标记 = agent_settled（整个 agent run 结束）；turn_end 每轮（含工具轮）都会发，不能当完成
+  // 完成标记 = agent_settled（整个 agent run 结束）；turn_end 每轮（含工具轮）都会发，不能当完成；
+  // done 事件携带本轮 token 总量（message_end usage 求和），前端据此渲染「用量 N tok」行
   if (e.type === 'agent_settled') {
-    return { seq: 0, kind: 'assistant', payload: { delta: '', done: true }, at };
+    return { seq: 0, kind: 'assistant', payload: { delta: '', done: true, tokens: turnTokens }, at };
   }
   return null;
 }
@@ -148,7 +149,7 @@ export function createPiHub(opts: { stateRoot: string; user: string; bindings: P
   function chatState(chatId: string): ChatState {
     let st = chats.get(chatId);
     if (!st) {
-      st = { session: null, buffer: [], waiters: [], done: false, enqueueChain: Promise.resolve(), turn: { text: 0, tools: 0, errors: 0, firstError: '', modelId: '' } };
+      st = { session: null, buffer: [], waiters: [], done: false, enqueueChain: Promise.resolve(), turn: { text: 0, tools: 0, errors: 0, firstError: '', modelId: '', tokens: 0 } };
       chats.set(chatId, st);
     }
     return st;
@@ -193,10 +194,10 @@ export function createPiHub(opts: { stateRoot: string; user: string; bindings: P
           toolName?: string;
           toolCallId?: string;
           assistantMessageEvent?: { type?: string; delta?: string };
-          message?: { stopReason?: string; errorMessage?: string; model?: string };
+          message?: { stopReason?: string; errorMessage?: string; model?: string; usage?: { totalTokens?: number } };
         };
         if (raw.type === 'tool_execution_start' && raw.toolName && raw.toolCallId) toolNames.set(raw.toolCallId, raw.toolName);
-        // 本轮统计：文本量 / 工具数 / 错误次数 / 首个错误原因 / 模型
+        // 本轮统计：文本量 / 工具数 / 错误次数 / 首个错误原因 / 模型 / token 用量
         if (raw.type === 'message_update' && raw.assistantMessageEvent?.type === 'text_delta') {
           st.turn.text += raw.assistantMessageEvent.delta?.length ?? 0;
         }
@@ -205,6 +206,7 @@ export function createPiHub(opts: { stateRoot: string; user: string; bindings: P
           if (raw.message?.stopReason === 'error') st.turn.errors += 1;
           if (!st.turn.firstError && raw.message?.errorMessage) st.turn.firstError = raw.message.errorMessage.slice(0, 300);
           if (!st.turn.modelId && raw.message?.model) st.turn.modelId = raw.message.model;
+          st.turn.tokens += raw.message?.usage?.totalTokens ?? 0;
         }
         // 空轮检测：settle 时无任何文本与工具 → 模型服务异常/空回复，必须让用户可见（含真实原因）
         if (raw.type === 'agent_settled' && st.turn.text === 0 && st.turn.tools === 0) {
@@ -228,7 +230,7 @@ export function createPiHub(opts: { stateRoot: string; user: string; bindings: P
             at: new Date().toISOString(),
           }, false);
         }
-        const projected = project(event, toolNames);
+        const projected = project(event, toolNames, st.turn.tokens);
         if (!projected) return;
         const isDone = projected.kind === 'assistant' && (projected.payload as { done?: boolean }).done === true;
         enqueue(st, chatId, projected, isDone);
@@ -243,7 +245,7 @@ export function createPiHub(opts: { stateRoot: string; user: string; bindings: P
     const session = await ensureChat(chatId);
     st.done = false;
     st.buffer.length = 0;
-    st.turn = { text: 0, tools: 0, errors: 0, firstError: '', modelId: '' };
+    st.turn = { text: 0, tools: 0, errors: 0, firstError: '', modelId: '', tokens: 0 };
     const userSeq = await appendChatEvent(stateRoot, chatId, user, { kind: 'user', payload: { text } });
     yield { seq: userSeq, kind: 'user', payload: { text }, at: new Date().toISOString() };
 

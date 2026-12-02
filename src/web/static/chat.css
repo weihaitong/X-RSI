@@ -319,8 +319,9 @@ body {
   margin: 0 20px 16px;
   box-shadow: var(--shadow);
 }
-/* 工具过程折叠组：思考/命令步骤默认折叠，简单尖角符 > 展开旋转为 v */
-.tool-group { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; box-shadow: var(--shadow); }
+/* 工具过程折叠组：扁平行（无卡片气泡），运行中自动展开，完成后收拢为一行「已完成，用时 X」 */
+.tool-group { background: none; border: none; box-shadow: none; border-radius: 0; }
+.tool-group:not([open]) .expand-all { display: none; } /* 收拢时只留一行，展开后才有「展开全部」 */
 .tool-group > summary,
 .tool-step > summary,
 .tool-think > summary {
@@ -360,6 +361,8 @@ body {
 .think-preview { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .think-content { padding: 6px 12px 6px 26px; color: var(--muted); white-space: pre-wrap; font-size: 13px; }
 .turn-footer { align-self: center; font-size: 12px; color: var(--muted); margin-top: 2px; }
+/* 用量行：最终结论最下方「用量 149K tok · 19:00」 */
+.usage-line { align-self: flex-start; font-size: 12px; color: var(--muted); }
 .tool-status { margin-left: auto; font-size: 12px; white-space: nowrap; }
 .tool-status.running { color: var(--accent); }
 .tool-status.ok { color: var(--ok); }

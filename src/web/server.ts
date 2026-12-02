@@ -336,6 +336,7 @@ export async function createWebServer(opts: WebServerOpts): Promise<{ server: Re
         '/': 'index.html',
         '/chat.js': 'chat.js',
         '/chat.css': 'chat.css',
+        '/fmt.js': 'fmt.js',
         '/logo.png': 'logo.png',
         '/vendor/marked.min.js': join('vendor', 'marked.min.js'),
         '/vendor/dompurify.min.js': join('vendor', 'dompurify.min.js'),
