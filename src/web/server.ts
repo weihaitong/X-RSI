@@ -187,6 +187,8 @@ export async function createWebServer(opts: WebServerOpts): Promise<{ server: Re
         sseWrite(res, 'system', { chatId }); // 首帧回传 chatId：新会话的后续消息才能落到同一会话
         try {
           for await (const ev of deps.hub.prompt(chatId, body.message)) {
+            // 用户事件不回传：客户端在发送时已渲染，回传会造成双条
+            if (ev.kind === 'user') continue;
             sseWrite(res, ev.kind, ev.payload);
           }
         } catch (e) {

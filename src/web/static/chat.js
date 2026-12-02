@@ -132,8 +132,53 @@ $('#new-chat').addEventListener('click', () => {
 
 const timeline = $('#timeline');
 
-// 工具过程折叠：turn 内连续工具事件收进一个 <details> 组（默认收起），不逐条刷屏
+// 工具过程折叠：turn 内连续工具事件收进一个 <details> 组（默认收起），
+// 每步以「动作标签（正在做什么）+ 细节摘录 + 时长 + 完成/失败」呈现，参考运行命令/思考/完成形态
 let toolGroup = null;
+const toolInFlight = new Map(); // toolCallId → { item, startedAt }
+
+// 工具名 → 动作标签：体现正在做什么，而非调用什么工具
+const TOOL_LABELS = {
+  bash: '运行命令',
+  read: '阅读文件',
+  edit: '编辑文件',
+  write: '写入文件',
+  grep: '查找内容',
+  find: '查找文件',
+  ls: '浏览目录',
+  ersi_wbterm: '远端命令',
+  ersi_workspace_browser: '工作区浏览器',
+  ersi_wbterm_auth: '凭证同步',
+  ersi_plan: '生成优化计划',
+  ersi_show_draft: '查看草稿',
+  ersi_draft_remove: '修改草稿',
+  ersi_draft_add: '修改草稿',
+  ersi_status: '查询状态',
+  ersi_report: '生成报告',
+};
+
+function labelFor(name) {
+  return TOOL_LABELS[name ?? ''] ?? name ?? '工具';
+}
+
+function stepDetail(payload) {
+  const args = payload.args ?? payload.input ?? {};
+  const detail =
+    args.command ?? args.path ?? args.pattern ?? args.url ?? args.target ?? args.id ?? args.action ?? '';
+  return typeof detail === 'string' ? detail.slice(0, 80) : '';
+}
+
+function renderToolItem(item, label, detail, statusText, statusCls) {
+  item.textContent = '';
+  const tag = el('span', 'tag', label);
+  item.appendChild(tag);
+  if (detail) {
+    const d = el('span', 'tool-result', detail);
+    item.appendChild(d);
+  }
+  const st = el('span', `tool-status ${statusCls ?? ''}`, statusText);
+  item.appendChild(st);
+}
 
 function resetToolGroup() {
   toolGroup = null;
@@ -147,21 +192,30 @@ function addToolItem(payload, target = timeline) {
     const list = el('div', 'tool-list');
     details.appendChild(list);
     target.appendChild(details);
-    toolGroup = { target, details, list, count: 0, last: '' };
+    toolGroup = { target, details, list, count: 0, lastLabel: '' };
   }
-  const item = el('div', 'tool-item');
   const name = payload.name ?? '';
+  const label = labelFor(name);
   if (payload.phase === 'start') {
-    item.innerHTML = `<span class="tag">${name}</span>`;
+    const item = el('div', 'tool-item');
+    renderToolItem(item, label, stepDetail(payload), '进行中…', 'running');
+    toolGroup.list.appendChild(item);
+    toolInFlight.set(payload.toolCallId ?? `t-${toolGroup.count}`, { item, startedAt: Date.now() });
   } else {
-    const text = (payload.text ?? '').slice(0, 400);
-    item.innerHTML = `<span class="tag">${name}</span><span class="tool-result">${md(text)}</span>`;
+    const inflight = payload.toolCallId ? toolInFlight.get(payload.toolCallId) : undefined;
+    const dur = inflight ? Math.max(1, Math.round((Date.now() - inflight.startedAt) / 1000)) : null;
+    const failed = /failed|aborted|mismatch|rejected|exit [1-9]/i.test(payload.text ?? '');
+    const item = inflight ? inflight.item : el('div', 'tool-item');
+    renderToolItem(item, label, stepDetail(payload) || '', `${failed ? '失败' : '完成'}${dur ? ` · ${dur}s` : ''}`, failed ? 'fail' : 'ok');
+    if (!inflight) {
+      toolGroup.list.appendChild(item);
+    }
+    if (payload.toolCallId) toolInFlight.delete(payload.toolCallId);
   }
-  toolGroup.list.appendChild(item);
   toolGroup.count += 1;
-  toolGroup.last = name;
+  toolGroup.lastLabel = label;
   const running = state.streaming ? ' · 进行中' : '';
-  toolGroup.details.querySelector('summary').textContent = `🛠 工具过程（${toolGroup.count} 步）· 最近：${toolGroup.last}${running}`;
+  toolGroup.details.querySelector('summary').textContent = `🛠 过程（${toolGroup.count} 步）· 最近：${toolGroup.lastLabel}${running}`;
   scrollBottom();
 }
 

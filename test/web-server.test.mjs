@@ -190,11 +190,12 @@ test('chat messages: SSE frames with v:1 envelope; history pagination shape', as
   assert.ok(res.headers.get('content-type').includes('text/event-stream'));
   const text = await res.text();
   const frames = text.split('\n\n').filter((f) => f.startsWith('data: ')).map((f) => JSON.parse(f.slice(6)));
-  assert.ok(frames.length >= 4);
+  assert.ok(frames.length >= 3);
   assert.equal(frames[0].v, 1);
   assert.equal(frames[0].kind, 'system');
   assert.equal(frames[0].payload.chatId, 'c1', 'first frame echoes chatId');
-  assert.equal(frames[1].kind, 'user');
+  assert.ok(!frames.some((f) => f.kind === 'user'), 'user event not relayed (client already rendered it — no double display)');
+  assert.ok(frames.some((f) => f.kind === 'assistant'), 'assistant frames relayed');
   const hist = await req(`${srv.url}/api/chat/sessions/c1/messages?limit=50`, { cookie });
   assert.equal(hist.status, 200);
   assert.ok(Array.isArray(hist.json.messages));

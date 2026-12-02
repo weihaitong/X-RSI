@@ -140,12 +140,20 @@ test('dreamgrad command: launcher and package bin entry exist', () => {
   assert.equal(pkg.bin.dreamgrad, './bin/dreamgrad', 'package bin entry registered');
 });
 
-test('tool process collapse: tool events fold into a collapsible group, not per-call bubbles', () => {
+test('tool process collapse: action labels describe what is being done, not tool names', () => {
   const js = readFileSync(join(staticDir, 'chat.js'), 'utf8');
   assert.ok(js.includes('<details'), 'native details element used for collapse');
   assert.ok(js.includes('工具过程'), 'group summary label');
   assert.ok(js.includes('toolGroup'), 'turn-grouped tool folding logic');
   assert.ok(!js.includes("addBubble('tool'"), 'no standalone tool bubble rendering');
+  // 动作标签：体现「正在做什么」（参考运行命令/思考/完成形态），而非工具名
+  assert.ok(js.includes('TOOL_LABELS'), 'action label mapping exists');
+  assert.ok(js.includes("bash: '运行命令'"), 'bash → 运行命令');
+  assert.ok(js.includes("ersi_wbterm: '远端命令'"), 'ersi_wbterm → 远端命令');
+  assert.ok(js.includes("read: '阅读文件'"), 'read → 阅读文件');
+  assert.ok(js.includes('完成'), 'done status per step');
+  assert.ok(js.includes('进行中'), 'in-progress status per step');
+  assert.ok(!js.includes('最近：${toolGroup.last}'), 'summary no longer shows raw tool names');
 });
 
 test('URL open intent: only pure-URL messages intercepted; compound requests go to the agent', () => {

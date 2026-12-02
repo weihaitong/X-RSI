@@ -172,8 +172,12 @@ body {
 .tool-group summary::before { content: '▸ '; color: var(--accent); }
 .tool-group[open] summary::before { content: '▾ '; }
 .tool-list { border-top: 1px solid var(--border); padding: 8px 12px; display: flex; flex-direction: column; gap: 6px; }
-.tool-item { font-size: 13px; }
-.tool-item .tool-result { color: var(--muted); margin-left: 6px; }
+.tool-item { font-size: 13px; display: flex; gap: 6px; align-items: baseline; flex-wrap: wrap; }
+.tool-item .tool-result { color: var(--muted); }
+.tool-item .tool-status { margin-left: auto; font-size: 12px; white-space: nowrap; }
+.tool-item .tool-status.running { color: var(--accent); }
+.tool-item .tool-status.ok { color: var(--ok); }
+.tool-item .tool-status.fail { color: var(--danger); }
 
 /* 对话流中的情境操作卡片（批准/执行/续跑/报告） */
 .card-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
