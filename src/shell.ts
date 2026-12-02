@@ -25,6 +25,29 @@ export async function runCli(opts: {
   const llmRsi = opts.env?.LLM_RSI ?? process.env.LLM_RSI;
   if (!llmRsi) throw new Error('LLM_RSI is not set (llm-rsi repo path)');
 
+  // podguard（铁律自动化）：wbterm 操作前先 hostname 核对当前标签页 pod 身份。
+  // 仅当生效环境存在 ERSI_POD_GUARD 时启用（web 触发的 job 注入）；纯 CLI 行为不变。
+  const effEnv = { ...process.env, ...opts.env };
+  if (opts.bin === 'wbterm' && effEnv.ERSI_POD_GUARD) {
+    let expected: string;
+    try {
+      expected = (JSON.parse(effEnv.ERSI_POD_GUARD) as { expected: string }).expected;
+    } catch {
+      throw new Error('podguard: invalid ERSI_POD_GUARD env');
+    }
+    const check = await runCli({
+      bin: 'wbterm',
+      args: ['exec', 'hostname'],
+      runDir: opts.runDir,
+      env: { ...opts.env, ERSI_POD_GUARD: '' }, // 空值使预检自身不再递归
+      timeoutMs: 60_000,
+    });
+    const got = check.stdout.trim().split('\n')[0].trim();
+    if (got !== expected) {
+      throw new Error(`pod identity mismatch: expected ${expected}, got ${got} — aborted`);
+    }
+  }
+
   const logsDir = join(opts.runDir, 'logs');
   await mkdir(logsDir, { recursive: true });
 

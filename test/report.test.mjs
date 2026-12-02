@@ -56,3 +56,17 @@ test('pareto html has three series', async () => {
   assert.ok(html.includes('吞吐'));
   assert.ok(html.includes('KV 容量'));
 });
+
+test('pareto html escapes script-breaking content (candidate id / runId XSS)', async () => {
+  const dir = fixtureRunDir();
+  // 恶意候选 id（可经 Pi 提议进入 plan）与恶意 runId
+  const state = JSON.parse(readFileSync(join(dir, 'state.json'), 'utf8'));
+  state.runId = '20261130-000000-<script>alert(1)</script>';
+  state.rounds[0].candidateId = '</script><script>alert(2)</script>';
+  writeFileSync(join(dir, 'state.json'), JSON.stringify(state));
+  const { path } = await renderParetoHtml(dir, fakeRoot);
+  const html = readFileSync(path, 'utf8');
+  assert.ok(!html.includes('</script><script>'), 'no script-break via candidate id');
+  assert.ok(!html.includes('<script>alert(1)</script>'), 'no script injection via runId');
+  assert.ok(html.includes('\\u003c/script>'), 'labels escaped as \\u003c');
+});

@@ -1,0 +1,13 @@
+#!/bin/sh
+# Portable launcher: resolves its own symlinks, then runs the real entrypoint.
+set -e
+self="$0"
+while [ -L "$self" ]; do
+  target=$(readlink "$self")
+  case $target in
+    /*) self="$target" ;;
+    *) self="$(dirname "$self")/$target" ;;
+  esac
+done
+dir=$(cd "$(dirname "$self")" && pwd)
+exec node "$dir/../src/cli.ts" "$@"

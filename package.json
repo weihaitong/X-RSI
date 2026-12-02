@@ -5,13 +5,17 @@
   "type": "module",
   "description": "E-RSI: Pi-backed closed-loop driver for llm-rsi inference engine parameter self-optimization.",
   "bin": {
-    "ersi": "./bin/ersi"
+    "ersi": "./bin/ersi",
+    "dreamgrad": "./bin/dreamgrad"
   },
   "scripts": {
     "test": "node --test \"test/*.test.mjs\"",
     "typecheck": "tsc -p tsconfig.json"
   },
-  "dependencies": {},
+  "dependencies": {
+    "@earendil-works/pi-coding-agent": "1.6.0",
+    "typebox": "1.3.27"
+  },
   "devDependencies": {
     "@types/node": "^24",
     "typescript": "^5.9"

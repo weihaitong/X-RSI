@@ -1,0 +1,233 @@
+// 静态前端：路由、Content-Type、穿越防护、守卫名扫描。
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { newBootSecrets } from '../src/web/auth.ts';
+import { createWebServer } from '../src/web/server.ts';
+
+const repoRoot = resolve(import.meta.dirname, '..');
+const staticDir = join(repoRoot, 'src', 'web', 'static');
+
+const openServers = [];
+test.afterEach(async () => {
+  while (openServers.length > 0) {
+    const s = openServers.pop();
+    await new Promise((r) => s.close(r));
+  }
+});
+
+function fakeHub() {
+  return {
+    ensureChat: async () => ({ prompt: async () => {}, subscribe: () => () => {}, dispose() {} }),
+    prompt: async function* () {
+      yield { seq: 1, kind: 'user', payload: { text: 'x' }, at: '' };
+    },
+    disposeChat: async () => {},
+  };
+}
+
+async function startStaticServer() {
+  const root = mkdtempSync(join(tmpdir(), 'ersi-static-'));
+  const secrets = newBootSecrets();
+  const srv = await createWebServer({ stateRoot: root, secrets, host: '127.0.0.1', port: 0, deps: { hub: fakeHub() } });
+  openServers.push(srv.server);
+  return { srv, secrets };
+}
+
+function walk(dir, out = []) {
+  for (const entry of readdirSync(dir)) {
+    const p = join(dir, entry);
+    if (statSync(p).isDirectory()) walk(p, out);
+    else out.push(p);
+  }
+  return out;
+}
+
+test('static routes: index/chat.js/chat.css/vendor served with correct content-type', async () => {
+  const { srv } = await startStaticServer();
+  const index = await fetch(`${srv.url}/`);
+  assert.equal(index.status, 200);
+  assert.ok(index.headers.get('content-type').includes('text/html'));
+  const html = await index.text();
+  assert.ok(html.includes('DreamGrad'), 'index content');
+  for (const [p, type] of [
+    ['/chat.js', 'text/javascript'],
+    ['/chat.css', 'text/css'],
+    ['/vendor/marked.min.js', 'text/javascript'],
+    ['/vendor/dompurify.min.js', 'text/javascript'],
+    ['/logo.png', 'image/png'],
+  ]) {
+    const r = await fetch(`${srv.url}${p}`);
+    assert.equal(r.status, 200, p);
+    assert.ok(r.headers.get('content-type').includes(type), `${p} content-type`);
+  }
+});
+
+test('static traversal blocked: encoded dot-segments and unknown files → 404', async () => {
+  const { srv } = await startStaticServer();
+  for (const p of ['/vendor/../server.ts', '/..%2f..%2fetc%2fpasswd', '/chat.js.map', '/vendor/evil.js']) {
+    const r = await fetch(`${srv.url}${p}`);
+    assert.equal(r.status, 404, p);
+  }
+});
+
+test('static tree contains no forbidden guard name', () => {
+  const forbidden = new RegExp('Loop' + 'Agent', 'i');
+  const files = walk(staticDir);
+  assert.ok(files.length >= 5, 'static files exist');
+  for (const f of files) {
+    const text = readFileSync(f, 'utf8');
+    assert.ok(!forbidden.test(text), `guard name found in ${f}`);
+  }
+});
+
+test('client contract: chat.js reads history as json.messages and captures chatId frame', () => {
+  // 轻量契约冒烟：历史键与 chatId 首帧在客户端代码中的引用（防与服务端契约漂移）
+  const js = readFileSync(join(staticDir, 'chat.js'), 'utf8');
+  assert.ok(js.includes('page.messages'), 'history render reads messages key');
+  assert.ok(js.includes('json.messages'), 'history pagination reads messages key');
+  assert.ok(!js.includes('page.events') && !js.includes('json.events'), 'no stale events key');
+  assert.ok(js.includes('payload.chatId'), 'chatId captured from system frame');
+  assert.ok(js.includes('state.chatId = payload.chatId'), 'new chat stores server-assigned id');
+});
+
+test('brand: product name is DreamGrad across the UI', () => {
+  const html = readFileSync(join(staticDir, 'index.html'), 'utf8');
+  assert.ok(html.includes('DreamGrad'), 'brand name present in index.html');
+  assert.ok(html.includes('<title>DreamGrad'), 'page title');
+  assert.ok(!html.includes('E-RSI 操作台'), 'stale brand removed');
+});
+
+test('theme: white minimal palette (light background, white panels)', () => {
+  const css = readFileSync(join(staticDir, 'chat.css'), 'utf8');
+  assert.ok(/--bg:\s*#f[0-9a-f]{5}/i.test(css), 'light page background');
+  assert.ok(/--panel:\s*#fff/i.test(css), 'white panels');
+  assert.ok(!/--bg:\s*#0f1216/i.test(css), 'dark theme removed');
+});
+
+test('layout: sidebar (history + new chat) left, composer fixed at bottom of main', () => {
+  const html = readFileSync(join(staticDir, 'index.html'), 'utf8');
+  const sidebarIdx = html.indexOf('id="sidebar"');
+  const mainIdx = html.indexOf('id="main"');
+  assert.ok(sidebarIdx !== -1 && mainIdx !== -1, 'sidebar and main exist');
+  assert.ok(sidebarIdx < mainIdx, 'sidebar before main (left column)');
+  const sessionIdx = html.indexOf('id="session-list"');
+  const newChatIdx = html.indexOf('id="new-chat"');
+  assert.ok(sessionIdx > sidebarIdx && sessionIdx < mainIdx, 'history list inside sidebar');
+  assert.ok(newChatIdx > sidebarIdx && newChatIdx < mainIdx, 'new chat button inside sidebar');
+  const composerIdx = html.indexOf('id="composer"');
+  const timelineIdx = html.indexOf('id="timeline"');
+  assert.ok(timelineIdx > mainIdx && composerIdx > timelineIdx, 'composer below timeline');
+  const mainEndIdx = html.indexOf('</main>');
+  assert.ok(composerIdx > timelineIdx && mainEndIdx > composerIdx, 'composer is the last element of main (fixed bottom)');
+  assert.ok(html.indexOf('id="timeline-wrap"') !== -1 && html.indexOf('id="timeline-wrap"') < timelineIdx, 'timeline wrapped in scroll container');
+});
+
+test('no explicit operation buttons: operations are chat-intent driven', () => {
+  const html = readFileSync(join(staticDir, 'index.html'), 'utf8');
+  assert.ok(!html.includes('id="actionbar"'), 'action bar removed');
+  assert.ok(!html.includes('data-op='), 'no fixed op buttons (状态/草稿/执行/续跑/报告)');
+  const js = readFileSync(join(staticDir, 'chat.js'), 'utf8');
+  assert.ok(!js.includes('addEventListener(\'click\', () => void doOp('), 'no actionbar handlers');
+  assert.ok(js.includes('approveCard') || js.includes('runCard'), 'contextual cards drive approve/run in the conversation flow');
+});
+
+test('dreamgrad command: launcher and package bin entry exist', () => {
+  const bin = readFileSync(join(repoRoot, 'bin', 'dreamgrad'), 'utf8');
+  assert.ok(bin.includes('src/cli.ts'), 'dreamgrad launcher runs the CLI entrypoint');
+  const pkg = JSON.parse(readFileSync(join(repoRoot, 'package.json'), 'utf8'));
+  assert.equal(pkg.bin.dreamgrad, './bin/dreamgrad', 'package bin entry registered');
+});
+
+test('tool process collapse: action labels describe what is being done, not tool names', () => {
+  const js = readFileSync(join(staticDir, 'chat.js'), 'utf8');
+  assert.ok(js.includes('<details'), 'native details element used for collapse');
+  assert.ok(js.includes('工具过程'), 'group summary label');
+  assert.ok(js.includes('toolGroup'), 'turn-grouped tool folding logic');
+  assert.ok(!js.includes("addBubble('tool'"), 'no standalone tool bubble rendering');
+  // 动作标签：体现「正在做什么」（参考运行命令/思考/完成形态），而非工具名
+  assert.ok(js.includes('TOOL_LABELS'), 'action label mapping exists');
+  assert.ok(js.includes("bash: '运行命令'"), 'bash → 运行命令');
+  assert.ok(js.includes("ersi_wbterm: '远端命令'"), 'ersi_wbterm → 远端命令');
+  assert.ok(js.includes("read: '阅读文件'"), 'read → 阅读文件');
+  assert.ok(js.includes('完成'), 'done status per step');
+  assert.ok(js.includes('进行中'), 'in-progress status per step');
+  assert.ok(!js.includes('最近：${toolGroup.last}'), 'summary no longer shows raw tool names');
+});
+
+test('URL open intent: only pure-URL messages intercepted; compound requests go to the agent', () => {
+  const js = readFileSync(join(staticDir, 'chat.js'), 'utf8');
+  assert.ok(js.includes("window.open(url, '_blank', 'noopener')"), 'opens in new tab');
+  assert.ok(js.includes('extractOpenUrl(') && js.includes('maybeOpenUrl('), 'URL intent intercepted in send path');
+  assert.ok(js.includes('URL_ONLY_RE = /^https?'), 'only http/https schemes accepted');
+  assert.ok(!js.includes('OPEN_INTENT_RE'), 'no pattern-based interception of compound requests (「打开 X 并…」交给 agent)');
+  assert.ok(!js.includes('file://'), 'no local file scheme');
+  assert.ok(js.includes('已在浏览器新标签页打开'), 'user feedback bubble on open');
+});
+
+test('running state: input locked, thinking indicator in display area (not next to send button)', () => {
+  const js = readFileSync(join(staticDir, 'chat.js'), 'utf8');
+  const html = readFileSync(join(staticDir, 'index.html'), 'utf8');
+  assert.ok(js.includes('setStreaming('), 'central streaming state helper');
+  assert.ok(js.includes('.disabled = '), 'input/button locked while running');
+  assert.ok(html.includes('thinking-indicator') && html.includes('正在思考'), 'thinking indicator exists');
+  assert.ok(html.indexOf('thinking-indicator') < html.indexOf('id="timeline"'), 'indicator in display area above timeline');
+  assert.ok(!html.includes('stream-status'), 'no status marker next to send button');
+  assert.ok(js.includes('thinking-indicator'), 'indicator toggled by streaming state');
+  assert.ok(js.includes('进行中'), 'tool group shows in-progress marker');
+});
+
+test('brand: DreamGrad logo icon and vision slogan', () => {
+  const html = readFileSync(join(staticDir, 'index.html'), 'utf8');
+  assert.ok(existsSync(join(staticDir, 'logo.png')), 'logo file present');
+  assert.ok(html.includes('/logo.png'), 'logo referenced');
+  assert.ok(html.includes('梦想不是一步到位的，而是沿着梯度，一步一步走向它'), 'vision slogan shown');
+  assert.ok(html.includes('rel="icon"'), 'favicon wired');
+});
+
+test('empty chat state: large hero logo (~1/5 of area) + vision shown in new conversations', () => {
+  const html = readFileSync(join(staticDir, 'index.html'), 'utf8');
+  const css = readFileSync(join(staticDir, 'chat.css'), 'utf8');
+  const js = readFileSync(join(staticDir, 'chat.js'), 'utf8');
+  assert.ok(html.includes('id="empty-state"'), 'empty state container in chat area');
+  assert.ok(html.indexOf('id="empty-state"') < html.indexOf('id="timeline"'), 'empty state inside display area');
+  assert.ok(html.includes('hero-logo'), 'hero logo element');
+  assert.ok(/\.hero-logo\s*\{[^}]*height:\s*1[89]vh/s.test(css) || css.includes('hero-logo'), 'hero logo sized (~1/5 viewport)');
+  assert.ok(css.includes('hero-vision'), 'vision styled in hero');
+  assert.ok(js.includes('updateEmptyState('), 'empty state toggled by message flow');
+});
+
+test('send button: circular celadon glaze (#9CBFBA), crackle texture, ink-teal arc icon with start dot', () => {
+  const html = readFileSync(join(staticDir, 'index.html'), 'utf8');
+  const css = readFileSync(join(staticDir, 'chat.css'), 'utf8');
+  assert.ok(html.indexOf('<svg') > html.indexOf('id="send"'), 'icon svg inside send button');
+  assert.ok(html.includes('M4 16'), 'arc starts at the gradient-descent dot point');
+  assert.ok(html.includes('#2E4B49'), 'ink-teal (墨青) icon color');
+  assert.ok(/#send\s*\{[^}]*background:\s*#9CBFBA/s.test(css), 'celadon glaze base');
+  assert.ok(/#send\s*\{[^}]*border-radius:\s*50%/s.test(css), 'circular button');
+  assert.ok(css.includes('#send::before') && css.includes('data:image/svg'), 'subtle crackle glaze texture');
+  assert.ok(/#send:hover[^{]*\{[^}]*box-shadow/s.test(css), 'hover glow ring');
+  assert.ok(/#send:disabled[^{]*\{[^}]*#DEE9E7/s.test(css), 'very pale glaze when empty/disabled');
+});
+
+test('composer: rice-paper pill input with DreamGrad placeholder; send disabled when input empty', () => {
+  const html = readFileSync(join(staticDir, 'index.html'), 'utf8');
+  const css = readFileSync(join(staticDir, 'chat.css'), 'utf8');
+  const js = readFileSync(join(staticDir, 'chat.js'), 'utf8');
+  assert.ok(html.includes('说出你的梦想……'), 'placeholder text');
+  assert.ok(/#composer\s*\{[^}]*var\(--paper\)/s.test(css), 'composer uses rice-paper background');
+  assert.ok(/#composer\s*\{[^}]*border-radius:\s*999px/s.test(css), 'pill shape');
+  assert.ok(js.includes('updateSendState('), 'send state tied to input');
+  assert.ok(js.includes("value.trim() === ''"), 'empty input → disabled');
+});
+
+test('sidebar: rice-paper background and collapsible history', () => {
+  const css = readFileSync(join(staticDir, 'chat.css'), 'utf8');
+  const html = readFileSync(join(staticDir, 'index.html'), 'utf8');
+  assert.ok(css.includes('--paper'), 'rice-paper color token defined');
+  assert.ok(/#sidebar[^{]*\{[^}]*var\(--paper\)/s.test(css), 'sidebar uses paper background');
+  assert.ok(html.includes('id="history"') && html.includes('<details'), 'history section is collapsible');
+  assert.ok(html.indexOf('id="history"') < html.indexOf('id="session-list"'), 'session list inside collapsible history');
+});

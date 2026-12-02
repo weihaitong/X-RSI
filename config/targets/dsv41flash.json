@@ -6,7 +6,7 @@
     "prefill": "test_dsv41flash_prefill_99",
     "decode": "test_dsv41flash_decode_99"
   },
-  "benchMinutes": 20,
+  "benchMinutes": 60,
   "applyMinutes": 30,
   "metricsSource": "terminal",
   "emulatorExtraArgs": [
@@ -15,7 +15,7 @@
     "--agent"
   ],
   "window": {
-    "start": "21:00",
+    "start": "00:00",
     "end": "24:00"
   },
   "piModel": "wizard-local/gpt-6-luna"

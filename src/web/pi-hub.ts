@@ -1,0 +1,232 @@
+// Pi 会话中枢：per-chatId 的 Pi SDK 会话生命周期、事件投影、聊天落盘。
+// 会话工具白名单钉死：noTools='builtin'（禁用内置 read/bash/edit/write）+
+// customTools = jail 读四件套 + ersi_* 注册表——Pi 会话无任何写类内置工具。
+// SDK 调用经 PiHubBindings 注入化（可单测）；生产绑定用 createAgentSession。
+
+import { createAgentSession, DefaultResourceLoader, getAgentDir, SessionManager } from '@earendil-works/pi-coding-agent';
+import { dirname, join, resolve } from 'node:path';
+import { appendChatEvent, type WebChatEvent } from './history.ts';
+import { ersiToolRegistry } from './tools.ts';
+import { webDirs } from './webstate.ts';
+
+const repoRoot = resolve(dirname(import.meta.dirname), '..');
+
+export type PiSessionLike = {
+  prompt(text: string): Promise<void>;
+  subscribe(fn: (e: unknown) => void): () => void;
+  dispose(): void;
+};
+
+export type PiHubBindings = {
+  createSession(opts: { cwd: string; sessionDir: string; customTools: unknown[]; tools: string[] }): Promise<PiSessionLike>;
+};
+
+/** 聊天大脑的操作指引：专属工具优先、人在环登录流、人工门底线（追加到默认 system prompt）。 */
+export const ERSI_CHAT_GUIDE = `## DreamGrad 操作指引（E-RSI 推理引擎自优化闭环）
+
+- 你运行在 DreamGrad 操作台中，拥有 E-RSI 专属工具：ersi_plan / ersi_show_draft / ersi_draft_remove / ersi_draft_add / ersi_status / ersi_report / ersi_wbterm / ersi_workspace_browser / ersi_wbterm_auth。
+- 登录/凭证类任务标准流：ersi_workspace_browser open 打开登录页 → 请用户在弹出窗口完成登录（绝不代填凭据、绝不读取凭据字段）→ 用户确认后 ersi_wbterm_auth sync → ersi_wbterm_auth login <service> --name <n> → ersi_wbterm exec 'hostname' 验证。
+- 变更底线：计划冻结/执行/续跑只能由用户在浏览器界面点击确认；你只能准备草稿并引导用户操作，不能绕过。
+- 优先用专属工具完成任务，不要无谓地 ls/find/grep 探索文件系统；远端命令优先 ersi_wbterm（自动 pod 身份核对）。
+- 环境事实：wbterm 二进制在 \$LLM_RSI/bin/wbterm（LLM_RSI 环境变量指向 llm-rsi 仓库，默认 ../llm-rsi）；**不要用 which/find 找它**，直接用或走 ersi_wbterm / ersi_wbterm_auth。
+- 浏览器/CDP/凭证操作一律用 ersi_workspace_browser 与 ersi_wbterm_auth（内部已封装 CDP 与 sync）；**不要自己写 playwright/puppeteer/CDP 脚本**。
+- 行动纪律：动手前先想清楚（必要时先 status 确认）；同一命令失败先分析原因，**不要连续盲目重试**。
+- 回复简洁，用中文。`;
+
+export function defaultPiHubBindings(): PiHubBindings {
+  return {
+    createSession: async (opts) => {
+      // continueRecent：目录有会话则续（历史可续），无会话则开新 —— 空目录安全（SDK 返回 fresh manager）
+      const sessionManager = SessionManager.continueRecent(opts.cwd, opts.sessionDir);
+      const resourceLoader = new DefaultResourceLoader({
+        cwd: opts.cwd,
+        agentDir: getAgentDir(),
+        appendSystemPromptOverride: (base) => [...base, ERSI_CHAT_GUIDE],
+      });
+      await resourceLoader.reload();
+      const { session } = await createAgentSession({
+        cwd: opts.cwd,
+        sessionManager,
+        resourceLoader,
+        customTools: opts.customTools as never[],
+        tools: opts.tools, // 全能力 Agent：内置工具全开 + ersi_*（模式匹配）启用
+      });
+      return session as unknown as PiSessionLike;
+    },
+  };
+}
+
+/** DreamGrad 全能力工具面：内置 read/bash/edit/write/grep/find/ls + 全部 ersi_* 工具。 */
+export const FULL_AGENT_TOOLS = ['read', 'bash', 'edit', 'write', 'grep', 'find', 'ls', 'ersi_*'];
+
+type ChatState = {
+  session: PiSessionLike | null;
+  buffer: WebChatEvent[];
+  waiters: ((ev: WebChatEvent | null) => void)[];
+  done: boolean;
+  /** 串行化落盘（保证调用序 = 文件序 = seq 序） */
+  enqueueChain: Promise<void>;
+};
+
+export type PiHub = {
+  ensureChat(chatId: string): Promise<PiSessionLike>;
+  prompt(chatId: string, text: string): AsyncIterable<WebChatEvent>;
+  disposeChat(chatId: string): Promise<void>;
+};
+
+/** SDK 事件 → 聊天事件投影；不识别的事件返回 null（前端忽略未知 kind 的扩展性原则）。 */
+function project(event: unknown, toolNames: Map<string, string>): WebChatEvent | null {
+  const e = event as {
+    type: string;
+    assistantMessageEvent?: { type: string; delta?: string };
+    toolName?: string;
+    toolCallId?: string;
+    args?: unknown;
+    input?: unknown;
+    content?: { type: string; text?: string }[];
+    result?: { content?: { type: string; text?: string }[] };
+    durationMs?: number;
+    isError?: boolean;
+  };
+  const at = new Date().toISOString();
+  if (e.type === 'message_update' && e.assistantMessageEvent?.type === 'text_delta') {
+    return { seq: 0, kind: 'assistant', payload: { delta: e.assistantMessageEvent.delta ?? '' }, at };
+  }
+  // SDK 会话事件：tool_execution_start / tool_execution_end（tool_call/tool_result 只是扩展钩子，不会到 subscribe）
+  if (e.type === 'tool_execution_start') {
+    return { seq: 0, kind: 'tool', payload: { phase: 'start', name: e.toolName, toolCallId: e.toolCallId, args: e.args }, at };
+  }
+  if (e.type === 'tool_execution_end') {
+    const text = (e.result?.content ?? [])
+      .filter((c) => c.type === 'text' && typeof c.text === 'string')
+      .map((c) => c.text ?? '')
+      .join('\n')
+      .slice(0, 2000);
+    // end 事件自带 toolName 与 SDK 实测 durationMs/isError，前端据此关闭「进行中」
+    return { seq: 0, kind: 'tool', payload: { phase: 'result', toolCallId: e.toolCallId, name: e.toolName, text, durationMs: e.durationMs, isError: e.isError }, at };
+  }
+  if (e.type === 'tool_result') {
+    const text = (e.content ?? [])
+      .filter((c) => c.type === 'text' && typeof c.text === 'string')
+      .map((c) => c.text ?? '')
+      .join('\n')
+      .slice(0, 2000);
+    const name = e.toolCallId ? toolNames.get(e.toolCallId) : undefined;
+    // input 为工具实参（含 runId 等），name 由 start 事件映射回填，供前端意图卡片定位操作对象
+    return { seq: 0, kind: 'tool', payload: { phase: 'result', toolCallId: e.toolCallId, name, text, input: e.input }, at };
+  }
+  // 完成标记 = agent_settled（整个 agent run 结束）；turn_end 每轮（含工具轮）都会发，不能当完成
+  if (e.type === 'agent_settled') {
+    return { seq: 0, kind: 'assistant', payload: { delta: '', done: true }, at };
+  }
+  return null;
+}
+
+export function createPiHub(opts: { stateRoot: string; user: string; bindings: PiHubBindings }): PiHub {
+  const { stateRoot, user, bindings } = opts;
+  const chats = new Map<string, ChatState>();
+
+  function chatState(chatId: string): ChatState {
+    let st = chats.get(chatId);
+    if (!st) {
+      st = { session: null, buffer: [], waiters: [], done: false, enqueueChain: Promise.resolve() };
+      chats.set(chatId, st);
+    }
+    return st;
+  }
+
+  function flush(st: ChatState): void {
+    while (st.buffer.length > 0 && st.waiters.length > 0) {
+      st.waiters.shift()!(st.buffer.shift()!);
+    }
+    if (st.done && st.buffer.length === 0) {
+      while (st.waiters.length > 0) st.waiters.shift()!(null);
+    }
+  }
+
+  /** 落盘后回填真实 seq 再进缓冲；串行链保证调用序 = 文件序 = seq 序。 */
+  function enqueue(st: ChatState, chatId: string, ev: WebChatEvent, markDone: boolean): void {
+    st.enqueueChain = st.enqueueChain.then(async () => {
+      ev.seq = await appendChatEvent(stateRoot, chatId, user, ev);
+      st.buffer.push(ev);
+      if (markDone) st.done = true;
+      flush(st);
+    });
+  }
+
+  async function ensureChat(chatId: string): Promise<PiSessionLike> {
+    const st = chatState(chatId);
+    if (!st.session) {
+      const dirs = await webDirs(stateRoot);
+      const sessionDir = join(dirs.sessions, user, chatId);
+      const customTools = ersiToolRegistry({ stateRoot });
+      const session = await bindings.createSession({
+        cwd: repoRoot,
+        sessionDir,
+        customTools,
+        tools: FULL_AGENT_TOOLS,
+      });
+      const toolNames = new Map<string, string>();
+      session.subscribe((event) => {
+        const raw = event as { type?: string; toolName?: string; toolCallId?: string };
+        if (raw.type === 'tool_execution_start' && raw.toolName && raw.toolCallId) toolNames.set(raw.toolCallId, raw.toolName);
+        const projected = project(event, toolNames);
+        if (!projected) return;
+        const isDone = projected.kind === 'assistant' && (projected.payload as { done?: boolean }).done === true;
+        enqueue(st, chatId, projected, isDone);
+      });
+      st.session = session;
+    }
+    return st.session;
+  }
+
+  async function* prompt(chatId: string, text: string): AsyncIterable<WebChatEvent> {
+    const st = chatState(chatId);
+    const session = await ensureChat(chatId);
+    st.done = false;
+    st.buffer.length = 0;
+    const userSeq = await appendChatEvent(stateRoot, chatId, user, { kind: 'user', payload: { text } });
+    yield { seq: userSeq, kind: 'user', payload: { text }, at: new Date().toISOString() };
+
+    const pending = session.prompt(text)
+      .catch((e) => {
+        enqueue(st, chatId, { seq: 0, kind: 'system', payload: { error: e instanceof Error ? e.message : String(e) }, at: new Date().toISOString() }, true);
+      })
+      .then(async () => {
+        // 兜底：prompt 已结束但 done 标记从未到达（异常路径）→ 结束流，防挂起。
+        // 必须先等 enqueue 串行链排空，否则会与事件落盘竞态（buffer 瞬间为空 ≠ 无事件）。
+        await st.enqueueChain;
+        if (st.buffer.length === 0 && !st.done) {
+          st.done = true;
+          flush(st);
+        }
+      });
+
+    for (;;) {
+      const ev = await new Promise<WebChatEvent | null>((res) => {
+        if (st.buffer.length > 0) {
+          res(st.buffer.shift()!);
+          return;
+        }
+        if (st.done) {
+          res(null);
+          return;
+        }
+        st.waiters.push(res);
+      });
+      if (ev === null) break;
+      yield ev;
+      if (ev.kind === 'assistant' && (ev.payload as { done?: boolean }).done) break;
+    }
+    await pending;
+  }
+
+  async function disposeChat(chatId: string): Promise<void> {
+    const st = chats.get(chatId);
+    if (!st?.session) return;
+    st.session.dispose();
+    st.session = null;
+  }
+
+  return { ensureChat, prompt, disposeChat };
+}

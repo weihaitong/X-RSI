@@ -2,7 +2,7 @@
 // （Global Constraints）。禁令字面量本身会触发正则，故按拼接构造（见 ledger Ruling）。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, readdirSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 
 const repoRoot = resolve(import.meta.dirname, '..');
@@ -12,8 +12,9 @@ const forbiddenBrand = new RegExp('Loop' + 'Agent', 'i');
 function walk(dir, out = []) {
   for (const entry of readdirSync(dir)) {
     const p = join(dir, entry);
-    if (statSync(p).isDirectory()) walk(p, out);
-    else out.push(p);
+    const st = lstatSync(p); // 不跟随符号链接：悬空链接不再 ENOENT（fixtures 历史残留的防御）
+    if (st.isDirectory() && !st.isSymbolicLink()) walk(p, out);
+    else if (st.isFile()) out.push(p);
   }
   return out;
 }

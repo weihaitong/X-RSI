@@ -1,19 +1,18 @@
 // E-RSI CLI：命令面（plan/approve/run/approve-run/status/watch/resume/report/doctor）。
 // 退出码：0 成功（含 window paused）/ 1 运行失败 / 2 输入非法 / 3 闸门拒绝。
 // 凭据只读 ~/.local/state/llm-rsi/*.json，doctor 不回显任何值。
+// plan/approve/status/report 的命令体在 src/ops.ts（web 层共用），此处只做参数组装与呈现。
 
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
-import { defaultThresholds, loadProfile, resolveLlmRsiPath, sha256File } from './config.ts';
+import { loadProfile, resolveLlmRsiPath } from './config.ts';
 import { runLoop, LoopError } from './loop.ts';
-import { observe } from './observe.ts';
-import { runPi } from './pi.ts';
-import { approvePlan, buildPlan, parseYamlLists, planDigest, validateCandidate, type Candidate, type Plan } from './plan.ts';
-import { renderParetoHtml, renderSummary } from './report.ts';
-import { ensureRunDir, loadState, saveState } from './state.ts';
+import { planDigest } from './plan.ts';
+import { loadState } from './state.ts';
+import { OpsError, latestRunDir, opsApprove, opsPlan, opsReport, opsStatus, readPlan, runDirOf, type OpsStatusResult } from './ops.ts';
 
 const repoRoot = resolve(dirname(import.meta.dirname));
 
@@ -35,6 +34,8 @@ Commands:
   ersi resume <run-id>     断点/跨夜续跑
   ersi report <run-id>     SUMMARY.md + pareto.html（单文件离线）
   ersi doctor              自检：llm-rsi 路径 / pi / 凭据就位 / 档案可载入（不回显凭据值）
+  ersi web [--host 127.0.0.1] [--port 8376] [--token <t>] [--state-root <dir>]
+      chat 式 Web 操作台（提计划/改草稿/批准/执行/报告）；非 loopback 绑定必须配置 token
 
 Exit codes: 0 ok（含 window paused）/ 1 run failure / 2 invalid input / 3 gate refused
 `;
@@ -44,37 +45,12 @@ function fail(msg: string, code: 1 | 2 | 3): never {
   process.exit(code);
 }
 
-function timestamp(): string {
-  const d = new Date();
-  const p = (n: number) => String(n).padStart(2, '0');
-  return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
-}
-
-function experimentsDir(llmRsi: string): string {
-  return join(llmRsi, 'experiments');
-}
-
-function runDirOf(llmRsi: string, runId: string): string {
-  const dir = join(experimentsDir(llmRsi), runId);
-  if (!existsSync(join(dir, 'plan.json'))) fail(`run not found or not planned: ${runId} (${dir})`, 2);
-  return dir;
-}
-
-function readPlan(llmRsi: string, runId: string): Plan {
-  return JSON.parse(readFileSync(join(runDirOf(llmRsi, runId), 'plan.json'), 'utf8')) as Plan;
-}
-
-async function latestRunDir(llmRsi: string): Promise<string | null> {
-  const root = experimentsDir(llmRsi);
-  if (!existsSync(root)) return null;
-  let best: { dir: string; mtime: number } | null = null;
-  for (const entry of readdirSync(root)) {
-    const dir = join(root, entry);
-    if (!existsSync(join(dir, 'state.json'))) continue;
-    const mtime = statSync(dir).mtimeMs;
-    if (!best || mtime > best.mtime) best = { dir, mtime };
-  }
-  return best?.dir ?? null;
+/** OpsError 转 CLI 退出码；其余异常原样抛出。 */
+function opWrap(fn: () => Promise<unknown>): Promise<unknown> {
+  return fn().catch((e: unknown) => {
+    if (e instanceof OpsError) fail(e.message, e.code);
+    throw e;
+  });
 }
 
 // ---------------------------------------------------------------- subcommands
@@ -114,132 +90,19 @@ async function cmdDoctor(): Promise<number> {
   return ok ? 0 : 1;
 }
 
-function stripFences(text: string): string {
-  return text
-    .replace(/^```(?:json)?\s*\n?/i, '')
-    .replace(/\n?```\s*$/, '')
-    .trim();
-}
-
-function extractCandidates(output: unknown): Candidate[] {
-  if (typeof output === 'string') output = JSON.parse(stripFences(output));
-  const o = output as { candidates?: Candidate[]; result?: unknown };
-  let result = o?.result;
-  if (typeof result === 'string') result = JSON.parse(stripFences(result));
-  return o?.candidates ?? (result as { candidates?: Candidate[] })?.candidates ?? [];
-}
-
 async function cmdPlan(target: string, piMode: boolean, candidatesFile: string | undefined, workload: string | undefined, maxRounds: number): Promise<number> {
-  const llmRsi = resolveLlmRsiPath();
-  process.env.LLM_RSI = llmRsi;
-  if (candidatesFile && !existsSync(candidatesFile)) fail(`candidates file not found: ${candidatesFile}`, 2);
-  let profile;
-  try {
-    profile = loadProfile(target);
-  } catch {
-    fail(`unknown target: ${target}`, 2);
-  }
-
-  const runId = `${timestamp()}-${target}`;
-  const runDir = await ensureRunDir(experimentsDir(llmRsi), runId);
-  process.stdout.write(`[observe] → ${runDir}\n`);
-  const obs = await observe(runDir);
-  if (obs.errors.length > 0) process.stdout.write(`[observe] ${obs.errors.length} error(s) recorded (best-effort)\n`);
-
-  let candidates: Candidate[];
-  if (piMode) {
-    const piRes = await runPi({
-      sessionId: `ersi-plan-${runId}`,
-      model: profile.piModel,
-      prompt: '读当前目录下的观测快照（observe/*.json），按系统提示输出候选清单 JSON。',
-      systemPromptFile: join(repoRoot, 'src', 'prompts', 'plan.md'),
-      cwd: runDir,
-      timeoutMs: 600_000,
-      logDir: join(runDir, 'pilogs'),
-    });
-    if (!piRes.ok) fail(`pi failed: ${piRes.error}`, 1);
-    candidates = extractCandidates(piRes.output);
-    if (candidates.length === 0) fail('pi produced no candidates', 1);
-  } else if (candidatesFile) {
-    candidates = JSON.parse(readFileSync(candidatesFile, 'utf8')) as Candidate[];
-  } else {
-    fail('plan requires --pi or --candidates <file>', 2);
-  }
-
-  const yamlText = readFileSync(join(llmRsi, profile.llmRsiYaml), 'utf8');
-  const lists = parseYamlLists(yamlText);
-  const draft: { target: string; maxRounds: number; workload?: string; candidates: Candidate[] } = {
-    target,
-    maxRounds,
-    workload,
-    candidates: [],
-  };
-  const mdLines = ['# 候选草稿（人工核实：删掉不要的，再 ersi approve）', ''];
-  for (const c of candidates) {
-    const issues = validateCandidate(c, profile, lists);
-    if (issues.length === 0) {
-      draft.candidates.push(c);
-      mdLines.push(`- ✅ ${c.id} ${c.delta}（${c.pod}）— ${c.rationale}`);
-    } else {
-      mdLines.push(`- ❌ ${c.id} ${c.delta} — 自动剔除：${issues[0].reason}`);
-    }
-  }
-  writeFileSync(join(runDir, 'candidates.draft.json'), `${JSON.stringify(draft, null, 2)}\n`);
-  writeFileSync(join(runDir, 'candidates.draft.md'), `${mdLines.join('\n')}\n`);
-  process.stdout.write(`[plan] ${draft.candidates.length} 个候选通过结构校验（${candidates.length - draft.candidates.length} 个被剔除）\n`);
-  process.stdout.write(`下一步：编辑 candidates.draft.md 后 ersi approve ${runId}\n`);
+  await opWrap(async () => {
+    const res = await opsPlan({ target, piMode, candidatesFile, workload, maxRounds });
+    for (const line of res.logs) process.stdout.write(`${line}\n`);
+  });
   return 0;
 }
 
 async function cmdApprove(runId: string, workload: string | undefined, maxRounds: number | undefined): Promise<number> {
-  const llmRsi = resolveLlmRsiPath();
-  const runDir = join(experimentsDir(llmRsi), runId);
-  const draftFile = join(runDir, 'candidates.draft.json');
-  const mdFile = join(runDir, 'candidates.draft.md');
-  if (!existsSync(draftFile)) fail(`no draft in ${runDir} — run ersi plan first`, 2);
-  const draft = JSON.parse(readFileSync(draftFile, 'utf8')) as { target: string; maxRounds: number; workload?: string; candidates: Candidate[] };
-  const profile = loadProfile(draft.target);
-
-  // 人工核实结果以 draft.md 的 ✅ 行为准（增删改都发生在 md），approve 重跑结构校验
-  const mdText = existsSync(mdFile) ? readFileSync(mdFile, 'utf8') : '';
-  const keptIds = new Set([...mdText.matchAll(/^\s*-\s*✅\s+(\S+)/gm)].map((m) => m[1]));
-  const selected = draft.candidates.filter((c) => keptIds.has(c.id));
-  if (selected.length === 0) fail('no candidates selected in candidates.draft.md — nothing to approve', 2);
-
-  // 单计划单 pod 角色（llm-rsi 远端操作绑定当前 wbterm 会话，--pod 只推导角色不选会话）
-  const pods = new Set(selected.map((c) => c.pod));
-  if (pods.size > 1) fail(`mixed pod roles in one plan unsupported: ${[...pods].join(', ')} — split into separate runs`, 2);
-
-  const lists = parseYamlLists(readFileSync(join(llmRsi, profile.llmRsiYaml), 'utf8'));
-  const valid: Candidate[] = [];
-  for (const c of selected) {
-    const issues = validateCandidate(c, profile, lists);
-    if (issues.length > 0) fail(`candidate ${c.id} failed re-validation: ${issues[0].reason}`, 2);
-    valid.push(c);
-  }
-
-  const wf = workload ?? draft.workload ?? profile.workload;
-  if (!wf || !existsSync(wf)) fail(`workload file missing — pass --workload <path>`, 2);
-
-  const plan = await buildPlan({
-    runId,
-    target: draft.target,
-    profile,
-    yamlSha256: await sha256File(join(llmRsi, profile.llmRsiYaml)),
-    candidates: valid,
-    maxRounds: maxRounds ?? draft.maxRounds,
-    workloadPath: wf,
+  await opWrap(async () => {
+    const res = await opsApprove({ runId, workload, maxRounds });
+    for (const line of res.logs) process.stdout.write(`${line}\n`);
   });
-  const { digest } = await approvePlan(runDir, plan);
-  process.stdout.write(`plan frozen: ${digest}\n`);
-  process.stdout.write('冻结候选清单：\n');
-  for (const c of plan.candidates) {
-    process.stdout.write(`  ${c.id} ${c.delta}（${c.pod}）— ${c.rationale}\n`);
-  }
-  process.stdout.write(
-    `授权范围：${plan.candidates.length} 候选 × 上限 ${plan.maxRounds} 轮 · 窗口 ${plan.window.start}–${plan.window.end} · 模式 ${plan.mode === 'auto' ? '--auto 无人值守' : '生产逐轮确认'}\n`,
-  );
-  process.stdout.write(`执行：ersi run --plan ${runId}${plan.mode === 'auto' ? ' --auto' : ''}\n`);
   return 0;
 }
 
@@ -282,17 +145,14 @@ async function cmdApproveRun(runId: string, round: string, digest: string): Prom
   return 0;
 }
 
-function printStatus(state: NonNullable<Awaited<ReturnType<typeof loadState>>>): void {
+function printStatus(state: OpsStatusResult): void {
   const verdicts = state.rounds.map((r) => `R${r.round}:${r.candidateId}=${r.verdict ?? '?'}`).join(' ');
   process.stdout.write(`phase: ${state.phase} · round: ${state.round} · step: ${state.step} · queue: [${state.queue.join(',')}] · ${verdicts}\n`);
 }
 
-async function cmdStatus(runId?: string): Promise<number> {
-  const llmRsi = resolveLlmRsiPath();
-  const dir = runId ? runDirOf(llmRsi, runId) : await latestRunDir(llmRsi);
-  if (!dir) fail('no run with state.json found — pass <run-id>', 2);
-  const state = await loadState(dir);
-  if (!state) fail(`no state.json in ${dir}`, 2);
+async function cmdStatus(runId: string | undefined): Promise<number> {
+  const state = (await opWrap(() => opsStatus(runId))) as OpsStatusResult | null;
+  if (!state) fail('no run with state.json found — pass <run-id>', 2);
   printStatus(state);
   return 0;
 }
@@ -304,7 +164,7 @@ async function cmdWatch(runId: string | undefined, intervalMs: number): Promise<
   for (;;) {
     const state = await loadState(dir);
     if (!state) fail(`no state.json in ${dir}`, 2);
-    printStatus(state);
+    printStatus({ ...state, runId: dir.split('/').pop()! });
     if (state.phase === 'completed' || state.phase === 'failed') return 0;
     await new Promise((r) => setTimeout(r, intervalMs));
   }
@@ -324,12 +184,39 @@ async function cmdResume(runId: string): Promise<number> {
 }
 
 async function cmdReport(runId: string): Promise<number> {
-  const llmRsi = resolveLlmRsiPath();
-  const runDir = runDirOf(llmRsi, runId);
-  const summary = await renderSummary(runDir);
-  writeFileSync(join(runDir, 'SUMMARY.md'), summary);
-  const { path } = await renderParetoHtml(runDir, llmRsi);
-  process.stdout.write(`→ ${join(runDir, 'SUMMARY.md')}\n→ ${path}\n`);
+  await opWrap(async () => {
+    const { summaryPath, paretoPath } = await opsReport(runId);
+    process.stdout.write(`→ ${summaryPath}\n→ ${paretoPath}\n`);
+  });
+  return 0;
+}
+
+async function cmdWeb(host: string | undefined, port: string | undefined, token: string | undefined, stateRoot: string | undefined): Promise<number> {
+  const { launchWeb } = await import('./web/launch.ts');
+  let res;
+  try {
+    res = await launchWeb({
+      host,
+      port: port === undefined ? undefined : Number(port),
+      token,
+      stateRoot,
+    });
+  } catch (e) {
+    fail(e instanceof Error ? e.message : String(e), 2);
+  }
+  process.stdout.write(`web console: ${res.url}\n`);
+  process.stdout.write(`boot token: ${res.bootToken}\n`);
+  process.stdout.write(`state root: ${res.stateRoot}\n`);
+  const shutdown = () => {
+    // 活跃连接（含长连 SSE）立即断开；2s 兜底强退；job 为 detached 不受影响
+    res.server.closeAllConnections?.();
+    const force = setTimeout(() => process.exit(0), 2000);
+    force.unref?.();
+    res.server.close(() => process.exit(0));
+  };
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
+  await new Promise(() => {}); // 常驻：信号触发优雅停机（job 为 detached 不受影响）
   return 0;
 }
 
@@ -347,6 +234,10 @@ async function main(): Promise<number> {
       plan: { type: 'string' },
       auto: { type: 'boolean' },
       interval: { type: 'string' },
+      host: { type: 'string' },
+      port: { type: 'string' },
+      token: { type: 'string' },
+      'state-root': { type: 'string' },
       help: { type: 'boolean', short: 'h' },
     },
     allowPositionals: true,
@@ -392,6 +283,8 @@ async function main(): Promise<number> {
     case 'report':
       if (!arg(0)) fail('report requires <run-id>', 2);
       return cmdReport(arg(0));
+    case 'web':
+      return cmdWeb(values.host, values.port, values.token, values['state-root']);
     default:
       fail(`unknown command: ${sub}（ersi --help）`, 2);
   }
