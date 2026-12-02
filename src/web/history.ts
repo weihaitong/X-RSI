@@ -19,13 +19,21 @@ function chatFile(stateRoot: string, user: string, chatId: string): string {
   return join(stateRoot, 'web', 'chats', user, `${chatId}.jsonl`);
 }
 
-/** 追加一条事件并返回自增 seq（seq 由文件行数推导，单进程同步追加保证无竞态）。 */
+/** 进程内 seq 计数缓存：避免每追加一条都全量重读 JSONL（O(n²) 同步 IO）。 */
+const seqCache = new Map<string, number>();
+
+/** 追加一条事件并返回自增 seq（单进程同步追加 + 计数缓存保证无竞态；重启后由文件行数重推导）。 */
 export async function appendChatEvent(stateRoot: string, chatId: string, user: string, event: AppendableEvent): Promise<number> {
   const dirs = await webDirs(stateRoot);
   const userDir = join(dirs.chats, user);
   await mkdirSync(userDir, { recursive: true });
   const file = join(userDir, `${chatId}.jsonl`);
-  const seq = existsSync(file) ? readFileSync(file, 'utf8').split('\n').filter(Boolean).length + 1 : 1;
+  let seq = seqCache.get(file);
+  if (seq === undefined) {
+    seq = existsSync(file) ? readFileSync(file, 'utf8').split('\n').filter(Boolean).length : 0;
+  }
+  seq += 1;
+  seqCache.set(file, seq);
   const record: WebChatEvent = { seq, kind: event.kind, payload: event.payload, at: new Date().toISOString() };
   appendFileSync(file, `${JSON.stringify(record)}\n`);
   return seq;

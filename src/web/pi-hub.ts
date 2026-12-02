@@ -18,18 +18,20 @@ export type PiSessionLike = {
 };
 
 export type PiHubBindings = {
-  createSession(opts: { cwd: string; sessionDir: string; customTools: unknown[]; noTools: 'builtin' }): Promise<PiSessionLike>;
+  createSession(opts: { cwd: string; sessionDir: string; customTools: unknown[]; noTools: 'builtin'; tools: string[] }): Promise<PiSessionLike>;
 };
 
 export function defaultPiHubBindings(): PiHubBindings {
   return {
     createSession: async (opts) => {
-      const sessionManager = SessionManager.create(opts.cwd, opts.sessionDir);
+      // continueRecent：目录有会话则续（历史可续），无会话则开新 —— 空目录安全（SDK 返回 fresh manager）
+      const sessionManager = SessionManager.continueRecent(opts.cwd, opts.sessionDir);
       const { session } = await createAgentSession({
         cwd: opts.cwd,
         sessionManager,
         customTools: opts.customTools as never[],
         noTools: opts.noTools,
+        tools: opts.tools, // 显式白名单：仅 10 个自定义工具启用，扩展/MCP 工具不进入
       });
       return session as unknown as PiSessionLike;
     },
@@ -58,15 +60,27 @@ function project(event: unknown): WebChatEvent | null {
     assistantMessageEvent?: { type: string; delta?: string };
     toolName?: string;
     toolCallId?: string;
+    args?: unknown;
+    content?: { type: string; text?: string }[];
   };
   const at = new Date().toISOString();
   if (e.type === 'message_update' && e.assistantMessageEvent?.type === 'text_delta') {
     return { seq: 0, kind: 'assistant', payload: { delta: e.assistantMessageEvent.delta ?? '' }, at };
   }
-  if (e.type === 'tool_call') {
-    return { seq: 0, kind: 'tool', payload: { phase: 'start', name: e.toolName, toolCallId: e.toolCallId }, at };
+  // SDK 实际事件名：tool_execution_start / tool_result（tool_call 只是扩展钩子，不会到 subscribe）
+  if (e.type === 'tool_execution_start') {
+    return { seq: 0, kind: 'tool', payload: { phase: 'start', name: e.toolName, toolCallId: e.toolCallId, args: e.args }, at };
   }
-  if (e.type === 'turn_end') {
+  if (e.type === 'tool_result') {
+    const text = (e.content ?? [])
+      .filter((c) => c.type === 'text' && typeof c.text === 'string')
+      .map((c) => c.text ?? '')
+      .join('\n')
+      .slice(0, 2000);
+    return { seq: 0, kind: 'tool', payload: { phase: 'result', toolCallId: e.toolCallId, text }, at };
+  }
+  // 完成标记 = agent_settled（整个 agent run 结束）；turn_end 每轮（含工具轮）都会发，不能当完成
+  if (e.type === 'agent_settled') {
     return { seq: 0, kind: 'assistant', payload: { delta: '', done: true }, at };
   }
   return null;
@@ -109,11 +123,13 @@ export function createPiHub(opts: { stateRoot: string; user: string; bindings: P
     if (!st.session) {
       const dirs = await webDirs(stateRoot);
       const sessionDir = join(dirs.sessions, user, chatId);
+      const customTools = [...jailedReadTools(allowedRoots()), ...ersiToolRegistry({ stateRoot })];
       const session = await bindings.createSession({
         cwd: repoRoot,
         sessionDir,
-        customTools: [...jailedReadTools(allowedRoots()), ...ersiToolRegistry()],
+        customTools,
         noTools: 'builtin',
+        tools: customTools.map((t) => t.name),
       });
       session.subscribe((event) => {
         const projected = project(event);
@@ -134,9 +150,19 @@ export function createPiHub(opts: { stateRoot: string; user: string; bindings: P
     const userSeq = await appendChatEvent(stateRoot, chatId, user, { kind: 'user', payload: { text } });
     yield { seq: userSeq, kind: 'user', payload: { text }, at: new Date().toISOString() };
 
-    const pending = session.prompt(text).catch((e) => {
-      enqueue(st, chatId, { seq: 0, kind: 'system', payload: { error: e instanceof Error ? e.message : String(e) }, at: new Date().toISOString() }, true);
-    });
+    const pending = session.prompt(text)
+      .catch((e) => {
+        enqueue(st, chatId, { seq: 0, kind: 'system', payload: { error: e instanceof Error ? e.message : String(e) }, at: new Date().toISOString() }, true);
+      })
+      .then(async () => {
+        // 兜底：prompt 已结束但 done 标记从未到达（异常路径）→ 结束流，防挂起。
+        // 必须先等 enqueue 串行链排空，否则会与事件落盘竞态（buffer 瞬间为空 ≠ 无事件）。
+        await st.enqueueChain;
+        if (st.buffer.length === 0 && !st.done) {
+          st.done = true;
+          flush(st);
+        }
+      });
 
     for (;;) {
       const ev = await new Promise<WebChatEvent | null>((res) => {
