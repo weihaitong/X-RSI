@@ -102,6 +102,26 @@ test('openUrlInWorkspaceBrowser: already running → no launch, only new tab', a
   }
 });
 
+test('openUrlInWorkspaceBrowser: existing tab with same URL → reused, no new tab (login state kept)', async () => {
+  const log = [];
+  const { server, port } = await fakeCdp(log);
+  try {
+    const res = await openUrlInWorkspaceBrowser({
+      url: 'https://nfmc.pingan.com.cn/',
+      port,
+      fetchImpl: fetch,
+      spawnImpl: fakeSpawn([]),
+      chromeBin: '/nonexistent-chrome',
+      stateFile: join(mkdtempSync(join(tmpdir(), 'ersi-wbterm-state-')), 'state.json'),
+    });
+    assert.equal(res.reused, true, 'existing tab reused');
+    assert.equal(res.newTab, false);
+    assert.ok(!log.some((l) => l.method === 'PUT'), 'no duplicate tab opened');
+  } finally {
+    server.close();
+  }
+});
+
 test('workspaceBrowserStatus: running + tabs when CDP up; not running otherwise', async () => {
   const { server, port } = await fakeCdp([]);
   try {
@@ -133,10 +153,14 @@ test('ersi_workspace_browser tool: open + status actions with injected deps', as
     const deps = { fetchImpl: fetch, spawnImpl: fakeSpawn([]), chromeBin: '/nonexistent-chrome', stateFile };
     const tools = ersiToolRegistry({ stateRoot, deps });
     const wb = tools.find((t) => t.name === 'ersi_workspace_browser');
-    const opened = await wb.execute('t1', { action: 'open', url: 'https://nfmc.pingan.com.cn/', port }, undefined, undefined, undefined);
+    const opened = await wb.execute('t1', { action: 'open', url: 'https://nfmc.pingan.com.cn/other', port }, undefined, undefined, undefined);
     assert.ok(!opened.isError, JSON.stringify(opened.content));
     assert.ok(opened.content[0].text.includes('已在工作区浏览器打开'), 'open result text');
     assert.ok(opened.content[0].text.includes(`:${port}`), 'cdp url in result');
+    // 同 URL 已有标签页 → 复用提示
+    const reused = await wb.execute('t3', { action: 'open', url: 'https://nfmc.pingan.com.cn/', port }, undefined, undefined, undefined);
+    assert.ok(!reused.isError);
+    assert.ok(reused.content[0].text.includes('复用'), 'reuse message when tab already open');
     const st = await wb.execute('t2', { action: 'status', port }, undefined, undefined, undefined);
     assert.ok(!st.isError);
     assert.ok(st.content[0].text.includes('运行中'));

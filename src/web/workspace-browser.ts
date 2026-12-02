@@ -81,7 +81,7 @@ export async function openUrlInWorkspaceBrowser(opts: {
   spawnImpl?: typeof spawn;
   chromeBin?: string;
   stateFile?: string;
-}): Promise<{ cdpUrl: string; launched: boolean; newTab: boolean }> {
+}): Promise<{ cdpUrl: string; launched: boolean; newTab: boolean; reused: boolean }> {
   const fetchImpl = opts.fetchImpl ?? fetch;
   const spawnImpl = opts.spawnImpl ?? spawn;
   const port = opts.port ?? DEFAULT_CDP_PORT;
@@ -99,9 +99,20 @@ export async function openUrlInWorkspaceBrowser(opts: {
     }
     if (!running) throw new Error(`workspace browser did not come up on ${cdpUrl} within 20s`);
   }
+  // 复用检查：已有同 URL 的标签页（登录态保留）→ 不重复打开
+  try {
+    const tabsRes = await fetchImpl(`${cdpUrl}/json/list`);
+    if (tabsRes.ok) {
+      const tabs = (await tabsRes.json()) as { type?: string; url?: string }[];
+      const hit = tabs.find((t) => t.type === 'page' && typeof t.url === 'string' && t.url.startsWith(opts.url));
+      if (hit) return { cdpUrl, launched, newTab: false, reused: true };
+    }
+  } catch {
+    // 列表读取失败 → 走新开路径
+  }
   // 新标签页（Chrome 111+ 需 PUT；URL 百分号编码）
   const res = await fetchImpl(`${cdpUrl}/json/new?${encodeURIComponent(opts.url)}`, { method: 'PUT' });
-  return { cdpUrl, launched, newTab: res.ok };
+  return { cdpUrl, launched, newTab: res.ok, reused: false };
 }
 
 export async function workspaceBrowserStatus(opts: {

@@ -47,12 +47,12 @@ const state = {
   busy: false,
 };
 
-/** 运行中状态：锁输入框、显示状态行、工具组「进行中」标记随 streaming 联动。 */
+/** 运行中状态：锁输入框、展示区顶部显示「正在思考…」、工具组「进行中」标记随 streaming 联动。 */
 function setStreaming(on) {
   state.streaming = on;
   $('#input').disabled = on;
   $('#send').disabled = on;
-  $('#stream-status').classList.toggle('hidden', !on);
+  $('#thinking-indicator').classList.toggle('hidden', !on);
   if (!on && toolGroup) {
     const s = toolGroup.details.querySelector('summary');
     s.textContent = s.textContent.replace(' · 进行中', '');

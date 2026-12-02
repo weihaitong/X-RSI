@@ -4,14 +4,17 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>DreamGrad</title>
+  <link rel="icon" href="/logo.png">
   <link rel="stylesheet" href="/chat.css">
 </head>
 <body>
   <div id="login" class="login hidden">
     <form id="login-form">
+      <img class="logo" src="/logo.png" alt="DreamGrad">
       <h1>Dream<span class="grad">Grad</span></h1>
-      <p class="muted">追逐梦想的推理引擎自优化操作台</p>
-      <input id="token" type="password" autocomplete="off" placeholder="输入启动 token（ersi web 启动时打印）" required>
+      <p class="vision">梦想不是一步到位的，而是沿着梯度，一步一步走向它</p>
+      <p class="muted">推理引擎自优化操作台</p>
+      <input id="token" type="password" autocomplete="off" placeholder="输入启动 token（dreamgrad web 启动时打印）" required>
       <button type="submit">登录</button>
       <p id="login-error" class="error hidden"></p>
     </form>
@@ -20,15 +23,21 @@
   <div id="app" class="app hidden">
     <aside id="sidebar">
       <div class="sidebar-head">
+        <img class="brand-logo" src="/logo.png" alt="">
         <span class="brand">Dream<span class="grad">Grad</span></span>
         <button id="new-chat" title="新对话">＋</button>
       </div>
-      <ul id="session-list"></ul>
-      <button id="show-more" class="link hidden">展开其余会话</button>
+      <p class="vision small">梦想不是一步到位的，而是沿着梯度，一步一步走向它</p>
+      <details id="history" open>
+        <summary>历史</summary>
+        <ul id="session-list"></ul>
+        <button id="show-more" class="link hidden">展开其余会话</button>
+      </details>
     </aside>
 
     <main id="main">
       <div id="timeline-wrap">
+        <div id="thinking-indicator" class="hidden">（助手）正在思考…</div>
         <button id="load-earlier" class="link hidden">加载更早消息</button>
         <div id="timeline"></div>
       </div>
@@ -36,7 +45,6 @@
       <div id="composer">
         <textarea id="input" rows="2" placeholder="说点什么：提计划、改草稿、看状态……"></textarea>
         <button id="send">发送</button>
-        <span id="stream-status" class="stream-status hidden">运行中…</span>
       </div>
     </main>
   </div>

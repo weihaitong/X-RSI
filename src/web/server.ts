@@ -333,13 +333,18 @@ export async function createWebServer(opts: WebServerOpts): Promise<{ server: Re
         '/': 'index.html',
         '/chat.js': 'chat.js',
         '/chat.css': 'chat.css',
+        '/logo.png': 'logo.png',
         '/vendor/marked.min.js': join('vendor', 'marked.min.js'),
         '/vendor/dompurify.min.js': join('vendor', 'dompurify.min.js'),
       };
       if (req.method === 'GET' && path in STATIC_FILES) {
         const staticDir = join(import.meta.dirname, 'static'); // server.ts 在 src/web/
         const abs = join(staticDir, STATIC_FILES[path]);
-        const type = extname(abs) === '.html' ? 'text/html; charset=utf-8' : extname(abs) === '.css' ? 'text/css; charset=utf-8' : 'text/javascript; charset=utf-8';
+        const type =
+          extname(abs) === '.html' ? 'text/html; charset=utf-8'
+          : extname(abs) === '.css' ? 'text/css; charset=utf-8'
+          : extname(abs) === '.png' ? 'image/png'
+          : 'text/javascript; charset=utf-8';
         const stream = createReadStream(abs);
         stream.on('error', () => {
           if (!res.headersSent) sendJson(res, 404, { error: 'not found' });

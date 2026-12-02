@@ -1,7 +1,7 @@
 // 静态前端：路由、Content-Type、穿越防护、守卫名扫描。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { newBootSecrets } from '../src/web/auth.ts';
@@ -51,12 +51,13 @@ test('static routes: index/chat.js/chat.css/vendor served with correct content-t
   assert.equal(index.status, 200);
   assert.ok(index.headers.get('content-type').includes('text/html'));
   const html = await index.text();
-  assert.ok(html.includes('ersi'), 'index content');
+  assert.ok(html.includes('DreamGrad'), 'index content');
   for (const [p, type] of [
     ['/chat.js', 'text/javascript'],
     ['/chat.css', 'text/css'],
     ['/vendor/marked.min.js', 'text/javascript'],
     ['/vendor/dompurify.min.js', 'text/javascript'],
+    ['/logo.png', 'image/png'],
   ]) {
     const r = await fetch(`${srv.url}${p}`);
     assert.equal(r.status, 200, p);
@@ -166,12 +167,31 @@ test('URL open intent: only pure-URL messages intercepted; compound requests go 
   assert.ok(js.includes('已在浏览器新标签页打开'), 'user feedback bubble on open');
 });
 
-test('running state: input locked while agent runs, visible status, tool group shows 进行中', () => {
+test('running state: input locked, thinking indicator in display area (not next to send button)', () => {
   const js = readFileSync(join(staticDir, 'chat.js'), 'utf8');
   const html = readFileSync(join(staticDir, 'index.html'), 'utf8');
   assert.ok(js.includes('setStreaming('), 'central streaming state helper');
   assert.ok(js.includes('.disabled = '), 'input/button locked while running');
-  assert.ok(html.includes('stream-status'), 'visible running status element');
-  assert.ok(js.includes('运行中'), 'running placeholder/status text');
+  assert.ok(html.includes('thinking-indicator') && html.includes('正在思考'), 'thinking indicator exists');
+  assert.ok(html.indexOf('thinking-indicator') < html.indexOf('id="timeline"'), 'indicator in display area above timeline');
+  assert.ok(!html.includes('stream-status'), 'no status marker next to send button');
+  assert.ok(js.includes('thinking-indicator'), 'indicator toggled by streaming state');
   assert.ok(js.includes('进行中'), 'tool group shows in-progress marker');
+});
+
+test('brand: DreamGrad logo icon and vision slogan', () => {
+  const html = readFileSync(join(staticDir, 'index.html'), 'utf8');
+  assert.ok(existsSync(join(staticDir, 'logo.png')), 'logo file present');
+  assert.ok(html.includes('/logo.png'), 'logo referenced');
+  assert.ok(html.includes('梦想不是一步到位的，而是沿着梯度，一步一步走向它'), 'vision slogan shown');
+  assert.ok(html.includes('rel="icon"'), 'favicon wired');
+});
+
+test('sidebar: rice-paper background and collapsible history', () => {
+  const css = readFileSync(join(staticDir, 'chat.css'), 'utf8');
+  const html = readFileSync(join(staticDir, 'index.html'), 'utf8');
+  assert.ok(css.includes('--paper'), 'rice-paper color token defined');
+  assert.ok(/#sidebar[^{]*\{[^}]*var\(--paper\)/s.test(css), 'sidebar uses paper background');
+  assert.ok(html.includes('id="history"') && html.includes('<details'), 'history section is collapsible');
+  assert.ok(html.indexOf('id="history"') < html.indexOf('id="session-list"'), 'session list inside collapsible history');
 });

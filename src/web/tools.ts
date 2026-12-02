@@ -276,6 +276,12 @@ export function ersiToolRegistry(opts: { stateRoot?: string; deps?: ToolDeps } =
           }
           if (!params.url) return { content: [{ type: 'text' as const, text: 'ersi_workspace_browser open: url required' }], details: undefined, isError: true };
           const res = await openUrlInWorkspaceBrowser({ url: params.url, port: params.port, ...(deps ?? {}) });
+          if (res.reused) {
+            return okResult(
+              `工作区浏览器已打开过 ${params.url}（登录态保留），直接复用该标签页，不重复打开。\n` +
+                `cdp: ${res.cdpUrl}\n请在该窗口确认登录状态；确认后回复我，我将执行 ersi_wbterm_auth sync 同步凭证。`,
+            );
+          }
           return okResult(
             `已在工作区浏览器打开：${params.url}\ncdp: ${res.cdpUrl}${res.launched ? '\n（浏览器未运行，已拉起可见窗口）' : ''}\n` +
               `请在弹出的浏览器窗口完成登录（RAM 企业账号/MFA），完成后调用 ersi_wbterm_auth sync。`,
