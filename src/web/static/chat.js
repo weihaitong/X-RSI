@@ -52,17 +52,14 @@ function updateSendState() {
   $('#send').disabled = state.streaming || $('#input').value.trim() === '';
 }
 
-/** 运行中状态：锁输入框、展示区顶部显示「正在思考…」、工具组「进行中」标记随 streaming 联动。 */
+/** 运行中状态：锁输入框、行内「正在思考…」、工具组「进行中」标记随 streaming 联动。 */
 function setStreaming(on) {
   state.streaming = on;
   $('#input').disabled = on;
   updateSendState();
-  $('#thinking-indicator').classList.toggle('hidden', !on);
+  if (!on) removeThinkingInline();
   updateEmptyState();
-  if (!on && toolGroup) {
-    const s = toolGroup.details.querySelector('summary');
-    s.textContent = s.textContent.replace(' · 进行中', '');
-  }
+  if (!on && toolGroup) summarizeGroup(false);
 }
 
 // ---------------------------------------------------------------- 登录
@@ -102,7 +99,8 @@ async function loadSessions() {
   for (const c of shown) {
     const li = el('li', 'session', c.title);
     li.dataset.chatId = c.chatId;
-    li.addEventListener('click', () => openChat(c.chatId));
+    li.dataset.createdAt = c.createdAt;
+    li.addEventListener('click', () => openChat(c.chatId, c.createdAt));
     list.appendChild(li);
   }
   if (json.length > 10) {
@@ -121,18 +119,32 @@ $('#show-more').addEventListener('click', async () => {
   for (const c of json) {
     const li = el('li', 'session', c.title);
     li.dataset.chatId = c.chatId;
-    li.addEventListener('click', () => openChat(c.chatId));
+    li.dataset.createdAt = c.createdAt;
+    li.addEventListener('click', () => openChat(c.chatId, c.createdAt));
     list.appendChild(li);
   }
   $('#show-more').classList.add('hidden');
 });
+
+function nowHHMM(iso) {
+  const d = iso ? new Date(iso) : new Date();
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+}
+
+/** 展示区时间行（新会话开头 / 打开会话开头）。 */
+function printTimeLine(text, prepend = false) {
+  const line = el('div', 'time-line', text);
+  if (prepend) timeline.insertBefore(line, timeline.firstChild);
+  else timeline.appendChild(line);
+  updateEmptyState();
+}
 
 $('#new-chat').addEventListener('click', () => {
   state.chatId = null;
   state.cursor = null;
   $('#timeline').textContent = '';
   $('#load-earlier').classList.add('hidden');
-  updateEmptyState();
+  printTimeLine(nowHHMM());
 });
 
 // ---------------------------------------------------------------- 时间线渲染
@@ -145,10 +157,13 @@ function updateEmptyState() {
   $('#empty-state').classList.toggle('hidden', hasContent);
 }
 
-// 工具过程折叠：turn 内连续工具事件收进一个 <details> 组（默认收起），
-// 每步以「动作标签（正在做什么）+ 细节摘录 + 时长 + 完成/失败」呈现，参考运行命令/思考/完成形态
+// 工具过程：turn 内连续工具事件收进一个 <details> 组（默认收起）；
+// 每步是可展开的完整过程（思考 / 入参 / 结果），参考工作台的「思考 + 运行命令 + 完成」形态
 let toolGroup = null;
-const toolInFlight = new Map(); // toolCallId → { item, startedAt }
+const toolInFlight = new Map(); // toolCallId → step
+let currentInFlight = null; // 最近一个未完成的 step
+let pendingThinking = ''; // 首个工具开始前的思考缓冲
+let anyToolStarted = false; // 本轮是否已有工具开始（结束后的文本视为最终答复）
 
 // 工具名 → 动作标签：体现正在做什么，而非调用什么工具
 const TOOL_LABELS = {
@@ -181,62 +196,115 @@ function stepDetail(payload) {
   return typeof detail === 'string' ? detail.slice(0, 80) : '';
 }
 
-function renderToolItem(item, label, detail, statusText, statusCls) {
-  item.textContent = '';
-  const tag = el('span', 'tag', label);
-  item.appendChild(tag);
-  if (detail) {
-    const d = el('span', 'tool-result', detail);
-    item.appendChild(d);
+function stepSection(body, title, text, insertFirst = false) {
+  const sec = el('div', 'step-section');
+  sec.appendChild(el('div', 'step-section-title', title));
+  const pre = el('pre', 'step-section-content');
+  pre.textContent = text;
+  sec.appendChild(pre);
+  if (insertFirst) body.insertBefore(sec, body.firstChild);
+  else body.appendChild(sec);
+  return pre;
+}
+
+function createStep(label, detail, argsText) {
+  const details = el('details', 'tool-step');
+  const summary = el('summary');
+  const head = el('span', 'step-head');
+  head.appendChild(el('span', 'tag', label));
+  if (detail) head.appendChild(el('span', 'tool-result', detail));
+  const status = el('span', 'tool-status running', '进行中…');
+  head.appendChild(status);
+  summary.appendChild(head);
+  details.appendChild(summary);
+  const body = el('div', 'step-body');
+  details.appendChild(body);
+  if (argsText) stepSection(body, '入参', argsText);
+  return { details, body, status, thinkPre: null, startedAt: Date.now() };
+}
+
+function appendThinkingTo(step, delta) {
+  if (!step.thinkPre) step.thinkPre = stepSection(step.body, '思考', '', true);
+  step.thinkPre.textContent += delta;
+}
+
+function ensureToolGroup(target = timeline) {
+  if (!toolGroup || toolGroup.target !== target) {
+    const details = el('details', 'tool-group');
+    const summary = el('summary');
+    const head = el('span', 'tool-group-head');
+    const labelSpan = el('span', 'tool-group-label');
+    const expand = el('span', 'link expand-all', '展开全部');
+    expand.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const open = expand.textContent === '展开全部';
+      details.querySelectorAll('.tool-step').forEach((d) => {
+        d.open = open;
+      });
+      expand.textContent = open ? '收起全部' : '展开全部';
+    });
+    head.appendChild(labelSpan);
+    head.appendChild(expand);
+    summary.appendChild(head);
+    const list = el('div', 'tool-list');
+    details.appendChild(list);
+    target.appendChild(details);
+    toolGroup = { target, details, labelSpan, list, count: 0, lastLabel: '' };
   }
-  const st = el('span', `tool-status ${statusCls ?? ''}`, statusText);
-  item.appendChild(st);
+  return toolGroup;
+}
+
+function summarizeGroup(running) {
+  if (!toolGroup) return;
+  toolGroup.labelSpan.textContent = `🛠 过程（${toolGroup.count} 步）· 最近：${toolGroup.lastLabel}${running ? ' · 进行中' : ''}`;
 }
 
 function resetToolGroup() {
   toolGroup = null;
+  toolInFlight.clear();
+  currentInFlight = null;
+  pendingThinking = '';
+  anyToolStarted = false;
 }
 
 function addToolItem(payload, target = timeline) {
-  if (!toolGroup || toolGroup.target !== target) {
-    const details = el('details', 'tool-group');
-    const summary = el('summary');
-    details.appendChild(summary);
-    const list = el('div', 'tool-list');
-    details.appendChild(list);
-    target.appendChild(details);
-    toolGroup = { target, details, list, count: 0, lastLabel: '' };
-  }
+  const group = ensureToolGroup(target);
   const name = payload.name ?? '';
   const label = labelFor(name);
   if (payload.phase === 'start') {
-    const item = el('div', 'tool-item');
-    renderToolItem(item, label, stepDetail(payload), '进行中…', 'running');
-    toolGroup.list.appendChild(item);
-    toolInFlight.set(payload.toolCallId ?? `t-${toolGroup.count}`, { item, startedAt: Date.now() });
+    const argsText = JSON.stringify(payload.args ?? {}, null, 2);
+    const step = createStep(label, stepDetail(payload), argsText.length > 4096 ? `${argsText.slice(0, 4096)}\n…(截断)` : argsText);
+    group.list.appendChild(step.details);
+    if (pendingThinking) {
+      appendThinkingTo(step, pendingThinking);
+      pendingThinking = '';
+    }
+    const id = payload.toolCallId ?? `t-${group.count}`;
+    toolInFlight.set(id, step);
+    currentInFlight = step;
+    anyToolStarted = true;
   } else {
-    const inflight = payload.toolCallId ? toolInFlight.get(payload.toolCallId) : undefined;
+    const inflightStep = payload.toolCallId ? toolInFlight.get(payload.toolCallId) : undefined;
+    const step = inflightStep ?? createStep(label, '', '');
+    const text = payload.text ?? '';
+    const capped = text.length > 8000 ? `${text.slice(0, 8000)}\n…(截断)` : text;
+    if (capped) stepSection(step.body, '结果', capped);
     const dur = payload.durationMs != null
       ? Math.max(1, Math.round(payload.durationMs / 1000))
-      : (inflight ? Math.max(1, Math.round((Date.now() - inflight.startedAt) / 1000)) : null);
-    const failed = payload.isError === true || /failed|aborted|mismatch|rejected|exit [1-9]/i.test(payload.text ?? '');
-    const statusText = `${failed ? '失败' : '完成'}${dur ? ` · ${dur}s` : ''}`;
-    const item = inflight ? inflight.item : el('div', 'tool-item');
-    if (inflight) {
-      // 就地更新状态（保留 start 时的动作标签与细节摘录）
-      const old = item.querySelector('.tool-status');
-      if (old) item.removeChild(old);
-      item.appendChild(el('span', `tool-status ${failed ? 'fail' : 'ok'}`, statusText));
-    } else {
-      renderToolItem(item, label, stepDetail(payload) || '', statusText, failed ? 'fail' : 'ok');
-      toolGroup.list.appendChild(item);
+      : (inflightStep ? Math.max(1, Math.round((Date.now() - inflightStep.startedAt) / 1000)) : null);
+    const failed = payload.isError === true || /failed|aborted|mismatch|rejected|exit [1-9]/i.test(text);
+    step.status.textContent = `${failed ? '失败' : '完成'}${dur ? ` · ${dur}s` : ''}`;
+    step.status.className = `tool-status ${failed ? 'fail' : 'ok'}`;
+    if (payload.toolCallId) {
+      toolInFlight.delete(payload.toolCallId);
+      if (currentInFlight === step) currentInFlight = null;
     }
-    if (payload.toolCallId) toolInFlight.delete(payload.toolCallId);
+    if (!step.details.parentElement) group.list.appendChild(step.details);
   }
-  toolGroup.count += 1;
-  toolGroup.lastLabel = label;
-  const running = state.streaming ? ' · 进行中' : '';
-  toolGroup.details.querySelector('summary').textContent = `🛠 过程（${toolGroup.count} 步）· 最近：${toolGroup.lastLabel}${running}`;
+  group.count += 1;
+  group.lastLabel = label;
+  summarizeGroup(state.streaming);
   updateEmptyState();
   scrollBottom();
 }
@@ -339,6 +407,23 @@ function scrollBottom() {
 
 // ---------------------------------------------------------------- 发送消息
 
+// 行内「正在思考…」提示：紧贴用户消息下方（非顶部 sticky）；助手第一条内容到达即消失
+let thinkingInline = null;
+
+function showThinkingInline() {
+  removeThinkingInline();
+  thinkingInline = el('div', 'thinking-inline', '正在思考…');
+  timeline.appendChild(thinkingInline);
+  scrollBottom();
+}
+
+function removeThinkingInline() {
+  if (thinkingInline) {
+    thinkingInline.remove();
+    thinkingInline = null;
+  }
+}
+
 // URL 意图拦截：仅当整条消息就是一个网址时本地打开（用户本人输入 = 用户意图，不经模型）；
 // 「打开 X 并做 Y」等复合请求一律交给 agent（它有 ersi_workspace_browser 工具可编排完整流程）
 const URL_ONLY_RE = /^https?:\/\/\S+$/i;
@@ -381,6 +466,7 @@ async function send() {
   $('#input').value = '';
   resetToolGroup(); // 新用户消息 → 新工具组
   addBubble('user', { text });
+  showThinkingInline(); // 思考提示紧跟用户输入下方
 
   const res = await fetch('/api/chat/messages', {
     method: 'POST',
@@ -415,7 +501,24 @@ async function send() {
         state.chatId = payload.chatId;
         continue;
       }
-      addBubble(kind, payload);
+      removeThinkingInline(); // 有实质内容到达 → 提示退场
+      // 助手文本路由：工具执行中 → 归入该步「思考」；首个工具前 → 缓冲进首步「思考」；工具结束后的 → 最终答复气泡
+      if (kind === 'assistant' && payload.delta && !payload.done) {
+        if (currentInFlight) {
+          appendThinkingTo(currentInFlight, payload.delta);
+        } else if (!anyToolStarted) {
+          pendingThinking += payload.delta;
+        } else {
+          addBubble(kind, payload);
+        }
+      } else if (kind === 'assistant' && payload.done) {
+        if (pendingThinking && !anyToolStarted) {
+          addBubble('assistant', { delta: pendingThinking });
+          pendingThinking = '';
+        }
+      } else {
+        addBubble(kind, payload);
+      }
       // 意图识别：工具完成后在对话流中给出情境操作卡片（批准/执行/报告）
       if (kind === 'tool' && payload.phase === 'result') {
         if (payload.name === 'ersi_plan' || /runId=([A-Za-z0-9._-]+)/.test(payload.text ?? '')) {
@@ -447,10 +550,11 @@ $('#input').addEventListener('keydown', (e) => {
 
 // ---------------------------------------------------------------- 历史分页
 
-async function openChat(chatId) {
+async function openChat(chatId, createdAt) {
   state.chatId = chatId;
   state.cursor = null;
   $('#timeline').textContent = '';
+  printTimeLine(nowHHMM(createdAt));
   const { json } = await api(`/api/chat/sessions/${chatId}/messages?limit=50`);
   renderHistory(json);
   updateEmptyState();

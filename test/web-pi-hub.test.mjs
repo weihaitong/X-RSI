@@ -141,4 +141,6 @@ test('ERSI_CHAT_GUIDE anti-wandering rules: wbterm path known, no playwright scr
   assert.ok(ERSI_CHAT_GUIDE.includes('不要用 which/find'), 'no binary hunting');
   assert.ok(ERSI_CHAT_GUIDE.includes('不要自己写 playwright'), 'no ad-hoc playwright scripts');
   assert.ok(ERSI_CHAT_GUIDE.includes('不要连续盲目重试'), 'analyze before retry');
+  assert.ok(ERSI_CHAT_GUIDE.includes('最终答复必须用 markdown 结构化'), 'structured final answer required');
+  assert.ok(ERSI_CHAT_GUIDE.includes('禁止大段裸文本'), 'no bare text dumps');
 });

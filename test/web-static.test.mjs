@@ -167,16 +167,36 @@ test('URL open intent: only pure-URL messages intercepted; compound requests go 
   assert.ok(js.includes('已在浏览器新标签页打开'), 'user feedback bubble on open');
 });
 
-test('running state: input locked, thinking indicator in display area (not next to send button)', () => {
+test('running state: input locked; inline thinking hint below the user message (no sticky, no 助手 prefix)', () => {
   const js = readFileSync(join(staticDir, 'chat.js'), 'utf8');
   const html = readFileSync(join(staticDir, 'index.html'), 'utf8');
   assert.ok(js.includes('setStreaming('), 'central streaming state helper');
   assert.ok(js.includes('.disabled = '), 'input/button locked while running');
-  assert.ok(html.includes('thinking-indicator') && html.includes('正在思考'), 'thinking indicator exists');
-  assert.ok(html.indexOf('thinking-indicator') < html.indexOf('id="timeline"'), 'indicator in display area above timeline');
-  assert.ok(!html.includes('stream-status'), 'no status marker next to send button');
-  assert.ok(js.includes('thinking-indicator'), 'indicator toggled by streaming state');
+  assert.ok(!html.includes('thinking-indicator'), 'no sticky top indicator');
+  assert.ok(js.includes('正在思考…'), 'thinking hint text');
+  assert.ok(!js.includes('（助手）正在思考'), 'no 助手 prefix');
+  const userBubbleIdx = js.indexOf("addBubble('user', { text });");
+  const thinkingIdx = js.indexOf('showThinkingInline();');
+  assert.ok(userBubbleIdx !== -1 && thinkingIdx > userBubbleIdx, 'thinking hint created after user bubble (below the input message)');
   assert.ok(js.includes('进行中'), 'tool group shows in-progress marker');
+});
+
+test('tool steps: collapsible full process with 思考/入参/结果 and expand-all', () => {
+  const js = readFileSync(join(staticDir, 'chat.js'), 'utf8');
+  assert.ok(js.includes('tool-step'), 'per-step collapsible details');
+  assert.ok(js.includes('入参'), 'args JSON section');
+  assert.ok(js.includes('结果'), 'result output section');
+  assert.ok(js.includes('思考'), 'thinking section');
+  assert.ok(js.includes('展开全部'), 'expand-all control');
+  assert.ok(js.includes('pendingThinking'), 'intro thinking buffered into first step');
+  assert.ok(js.includes('8000') || js.includes('8 * 1024'), 'result output capped');
+});
+
+test('new session prints a time line at the top of the display area', () => {
+  const js = readFileSync(join(staticDir, 'chat.js'), 'utf8');
+  assert.ok(js.includes('time-line'), 'time line element');
+  assert.ok(js.includes('printTimeLine('), 'time line renderer');
+  assert.ok(js.includes('padStart(2, \'0\')') || js.includes("padStart(2,'0')"), 'HH:MM formatting');
 });
 
 test('brand: DreamGrad logo icon and vision slogan', () => {

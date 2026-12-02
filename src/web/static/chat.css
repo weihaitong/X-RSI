@@ -118,19 +118,19 @@ body {
   flex-direction: column;
   gap: 12px;
 }
-#thinking-indicator {
-  position: sticky;
-  top: 0;
-  z-index: 5;
-  align-self: center;
-  background: var(--panel);
-  border: 1px solid var(--border);
-  border-radius: 999px;
-  padding: 4px 14px;
+/* 行内「正在思考…」：紧贴用户消息下方 */
+.thinking-inline {
+  align-self: flex-start;
   font-size: 13px;
   color: var(--accent);
-  box-shadow: var(--shadow);
+  padding: 2px 4px;
   animation: pulse 1.2s ease-in-out infinite;
+}
+/* 展示区时间行（新会话开头） */
+.time-line {
+  align-self: center;
+  font-size: 12px;
+  color: var(--muted);
 }
 #timeline { display: flex; flex-direction: column; gap: 12px; }
 /* 新会话空态：大 logo（约 1/5 视口高）+ 愿景 */
@@ -209,7 +209,7 @@ body {
   margin: 0 20px 16px;
   box-shadow: var(--shadow);
 }
-/* 工具过程折叠组 */
+/* 工具过程折叠组：每步可展开（思考/入参/结果） */
 .tool-group { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; box-shadow: var(--shadow); }
 .tool-group summary {
   padding: 8px 12px;
@@ -222,13 +222,35 @@ body {
 .tool-group summary::-webkit-details-marker { display: none; }
 .tool-group summary::before { content: '▸ '; color: var(--accent); }
 .tool-group[open] summary::before { content: '▾ '; }
-.tool-list { border-top: 1px solid var(--border); padding: 8px 12px; display: flex; flex-direction: column; gap: 6px; }
-.tool-item { font-size: 13px; display: flex; gap: 6px; align-items: baseline; flex-wrap: wrap; }
-.tool-item .tool-result { color: var(--muted); }
-.tool-item .tool-status { margin-left: auto; font-size: 12px; white-space: nowrap; }
-.tool-item .tool-status.running { color: var(--accent); }
-.tool-item .tool-status.ok { color: var(--ok); }
-.tool-item .tool-status.fail { color: var(--danger); }
+.tool-group-head { display: flex; align-items: center; gap: 10px; }
+.tool-group-head .expand-all { margin-left: auto; font-size: 12px; }
+.tool-list { border-top: 1px solid var(--border); padding: 6px 12px; display: flex; flex-direction: column; gap: 4px; }
+.tool-step > summary { list-style: none; cursor: pointer; padding: 4px 0; }
+.tool-step > summary::-webkit-details-marker { display: none; }
+.tool-step > summary::before { content: '▸ '; color: var(--muted); }
+.tool-step[open] > summary::before { content: '▾ '; }
+.tool-step[open] > summary .step-head { font-weight: 600; }
+.step-head { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
+.step-head .tool-result { color: var(--muted); }
+.tool-status { margin-left: auto; font-size: 12px; white-space: nowrap; }
+.tool-status.running { color: var(--accent); }
+.tool-status.ok { color: var(--ok); }
+.tool-status.fail { color: var(--danger); }
+.step-body { padding: 6px 0 6px 16px; display: flex; flex-direction: column; gap: 8px; }
+.step-section-title { font-size: 12px; color: var(--muted); margin-bottom: 2px; }
+.step-section-content {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px;
+  font-family: ui-monospace, Menlo, monospace;
+  font-size: 12px;
+  white-space: pre-wrap;
+  word-break: break-all;
+  max-height: 260px;
+  overflow-y: auto;
+  margin: 0;
+}
 
 /* 对话流中的情境操作卡片（批准/执行/续跑/报告） */
 .card-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
