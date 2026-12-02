@@ -96,3 +96,13 @@ export async function listChats(stateRoot: string, user: string): Promise<ChatMe
     .filter((c) => c.user === user)
     .sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : -1));
 }
+
+/** 重命名会话：只改 title（trim 后存储），不 bump updatedAt（列表顺序不变）；找不到 → false。 */
+export async function renameChat(stateRoot: string, user: string, chatId: string, title: string): Promise<boolean> {
+  const index = await loadWebIndex(stateRoot);
+  const meta = index.chats.find((c) => c.chatId === chatId && c.user === user);
+  if (!meta) return false;
+  meta.title = title.trim();
+  await saveWebIndex(stateRoot, index);
+  return true;
+}

@@ -332,3 +332,24 @@ test('open mode (loopback no-token): APIs reachable without cookie; CSRF/Origin 
   });
   assert.equal(ok.status, 200, 'same-origin mutation with CSRF header passes in open mode');
 });
+
+test('chat rename: title updated (trimmed), order stable, guarded 400/404/403', async () => {
+  const { srv, secrets } = await startServer();
+  const login = await req(`${srv.url}/api/auth/login`, { method: 'POST', body: { token: secrets.token }, csrf: false });
+  const cookie = cookieValue(login.cookies);
+  await req(`${srv.url}/api/chat/events`, { method: 'POST', body: { chatId: 'c1', kind: 'user', payload: { text: 'x' } }, cookie });
+  await req(`${srv.url}/api/chat/events`, { method: 'POST', body: { chatId: 'c2', kind: 'user', payload: { text: 'x' } }, cookie });
+  const before = await req(`${srv.url}/api/chat/sessions`, { cookie });
+  const ok = await req(`${srv.url}/api/chat/sessions/c1/rename`, { method: 'POST', body: { title: ' 新标题 ' }, cookie });
+  assert.equal(ok.status, 200);
+  const after = await req(`${srv.url}/api/chat/sessions`, { cookie });
+  assert.equal(after.json.find((c) => c.chatId === 'c1').title, '新标题', 'title stored trimmed');
+  assert.equal(after.json.find((c) => c.chatId === 'c1').updatedAt, before.json.find((c) => c.chatId === 'c1').updatedAt, 'rename does not bump updatedAt');
+  assert.deepEqual(after.json.map((c) => c.chatId), before.json.map((c) => c.chatId), 'order unchanged');
+  assert.equal((await req(`${srv.url}/api/chat/sessions/c1/rename`, { method: 'POST', body: { title: '   ' }, cookie })).status, 400, 'blank title');
+  assert.equal((await req(`${srv.url}/api/chat/sessions/c1/rename`, { method: 'POST', body: { title: 'x'.repeat(41) }, cookie })).status, 400, 'title too long');
+  assert.equal((await req(`${srv.url}/api/chat/sessions/bad%2Fid/rename`, { method: 'POST', body: { title: 't' }, cookie })).status, 400, 'invalid chat-id');
+  assert.equal((await req(`${srv.url}/api/chat/sessions/nope/rename`, { method: 'POST', body: { title: 't' }, cookie })).status, 404, 'unknown chat');
+  assert.equal((await req(`${srv.url}/api/chat/sessions/c1/rename`, { method: 'POST', body: { title: 't' }, cookie, csrf: false })).status, 403, 'csrf required');
+  assert.equal((await req(`${srv.url}/api/chat/sessions/c1/rename`, { method: 'POST', body: { title: 't' } })).status, 401, 'auth required');
+});
