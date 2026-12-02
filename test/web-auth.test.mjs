@@ -33,13 +33,15 @@ test('verifyBootToken: correct passes, wrong/empty rejected', () => {
   assert.ok(!verifyBootToken(s, ''));
 });
 
-test('checkOrigin: host must match; origin absent ok, same-origin ok, cross-origin rejected', () => {
-  const base = '127.0.0.1:8899';
+test('checkOrigin: origin absent ok; origin must match request host (proxy passthrough works)', () => {
   const req = (headers) => ({ headers });
-  assert.ok(checkOrigin(req({ host: base }), base));
-  assert.ok(checkOrigin(req({ host: base, origin: `http://${base}` }), base));
-  assert.ok(!checkOrigin(req({ host: 'evil.example:8899' }), base));
-  assert.ok(!checkOrigin(req({ host: base, origin: 'http://evil.example' }), base));
+  assert.ok(checkOrigin(req({ host: '127.0.0.1:8899' })));
+  assert.ok(checkOrigin(req({ host: '127.0.0.1:8899', origin: 'http://127.0.0.1:8899' })));
+  // 反代场景：绑定 0.0.0.0，Host 被反代改写为公网域名 → 同源校验必须通过
+  assert.ok(checkOrigin(req({ host: 'ersi.example.com', origin: 'https://ersi.example.com' })));
+  assert.ok(checkOrigin(req({ host: 'localhost:8899', origin: 'http://localhost:8899' })));
+  assert.ok(!checkOrigin(req({ host: 'ersi.example.com', origin: 'http://evil.example' })));
+  assert.ok(!checkOrigin(req({ origin: 'http://x.example' })));
 });
 
 test('requireCsrf: mutation requests must carry X-Requested-With: ersi-web', () => {

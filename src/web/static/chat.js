@@ -212,6 +212,11 @@ async function send() {
     headers: { 'content-type': 'application/json', 'x-requested-with': CSRF },
     body: JSON.stringify({ chatId: state.chatId ?? undefined, message: text }),
   });
+  if (res.status === 401) {
+    showLogin();
+    state.streaming = false;
+    return;
+  }
   if (!res.ok) {
     addBubble('system', { error: `请求失败 ${res.status}` });
     state.streaming = false;
@@ -230,8 +235,13 @@ async function send() {
       buf = buf.slice(idx + 2);
       if (!frame.startsWith('data: ')) continue;
       const { kind, payload } = JSON.parse(frame.slice(6));
+      // 首帧回传 chatId：新会话从此落到同一会话
+      if (kind === 'system' && payload.chatId) {
+        state.chatId = payload.chatId;
+        continue;
+      }
       addBubble(kind, payload);
-      // 从 ersi_plan 工具卡提取 runId 与 workload 线索（自动填 action bar）
+      // 从 ersi_plan 工具卡提取 runId（自动填 action bar）
       if (kind === 'tool' && payload.name === 'ersi_plan') {
         const m = /runId=([A-Za-z0-9._-]+)/.exec(JSON.stringify(payload));
         if (m) $('#run-id').value = m[1];
@@ -262,7 +272,7 @@ async function openChat(chatId) {
 }
 
 function renderHistory(page) {
-  for (const ev of page.events) addBubble(ev.kind, ev.payload);
+  for (const ev of page.messages) addBubble(ev.kind, ev.payload);
   state.cursor = page.nextCursor;
 }
 
@@ -272,7 +282,7 @@ $('#load-earlier').addEventListener('click', async () => {
   const scrollTopBefore = $('#main').scrollTop;
   const heightBefore = $('#main').scrollHeight;
   const wrap = el('div', 'history-page');
-  for (const ev of json.events) addBubble(ev.kind, ev.payload, wrap);
+  for (const ev of json.messages) addBubble(ev.kind, ev.payload, wrap);
   while (wrap.firstChild) timeline.insertBefore(wrap.firstChild, timeline.firstChild);
   $('#main').scrollTop = scrollTopBefore + ($('#main').scrollHeight - heightBefore);
   state.cursor = json.nextCursor;
@@ -299,7 +309,9 @@ async function doOp(op) {
     } else if (op === 'draft') {
       await openDraftModal(runId);
     } else if (op === 'report') {
-      window.open(`/api/artifacts/${runId}/SUMMARY.md`, '_blank');
+      // 报告由聊天大脑经 ersi_report 工具生成，再开产物页
+      $('#input').value = `请为 run ${runId} 生成报告（调用 ersi_report，然后告诉我产物路径）。`;
+      $('#send').click();
     } else if (op === 'run' || op === 'resume') {
       const { status, json } = await api(`/api/plan/${runId}`);
       if (status !== 200) {

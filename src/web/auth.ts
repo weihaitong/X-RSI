@@ -14,10 +14,8 @@ export type BootSecrets = {
 };
 
 export function newBootSecrets(): BootSecrets {
-  const alpha = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789';
-  let token = '';
-  for (let i = 0; i < 32; i += 1) token += alpha[Math.floor(Math.random() * alpha.length)];
-  return { token, cookieKey: randomBytes(32), gateKey: randomBytes(32) };
+  // 能力令牌必须密码学随机（randomBytes），不能用 Math.random
+  return { token: randomBytes(32).toString('base64url'), cookieKey: randomBytes(32), gateKey: randomBytes(32) };
 }
 
 export function verifyBootToken(secrets: BootSecrets, candidate: string): boolean {
@@ -52,13 +50,13 @@ export function verifySessionCookie(cookieKey: Buffer, value: string | undefined
   return user;
 }
 
-/** Host 必须与 baseOrigin 一致；Origin 头存在时必须同源。 */
-export function checkOrigin(req: { headers: Record<string, string | string[] | undefined> }, baseOrigin: string): boolean {
+/** 同源校验：Origin 头存在时必须与请求自身的 Host 头同源（适配反代 Host 透传与任意绑定地址）。 */
+export function checkOrigin(req: { headers: Record<string, string | string[] | undefined> }): boolean {
   const host = req.headers.host;
-  if (typeof host !== 'string' || host !== baseOrigin) return false;
+  if (typeof host !== 'string' || host.length === 0) return false;
   const origin = req.headers.origin;
   if (origin === undefined) return true;
-  return origin === `http://${baseOrigin}` || origin === `https://${baseOrigin}`;
+  return origin === `http://${host}` || origin === `https://${host}`;
 }
 
 /** 变更请求必须带 CSRF 头。 */

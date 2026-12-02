@@ -108,10 +108,7 @@ export async function createWebServer(opts: WebServerOpts): Promise<{ server: Re
       const requireMutationGuard = (exemptCsrf = false): string | null => {
         const user = requireAuth();
         if (user === null) return null;
-        const addrInfo = server.address();
-        const livePort = typeof addrInfo === 'object' && addrInfo !== null ? addrInfo.port : '';
-        const baseOrigin = `${host}:${livePort}`;
-        if (!checkOrigin(req, baseOrigin)) {
+        if (!checkOrigin(req)) {
           sendJson(res, 403, { error: 'origin/host check failed' });
           return null;
         }
@@ -167,6 +164,7 @@ export async function createWebServer(opts: WebServerOpts): Promise<{ server: Re
         }
         await touchChat(stateRoot, user, chatId, typeof body.chatId === 'string' ? {} : { title: body.message.slice(0, 40) });
         res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-cache', connection: 'keep-alive' });
+        sseWrite(res, 'system', { chatId }); // 首帧回传 chatId：新会话的后续消息才能落到同一会话
         try {
           for await (const ev of deps.hub.prompt(chatId, body.message)) {
             sseWrite(res, ev.kind, ev.payload);
@@ -181,7 +179,8 @@ export async function createWebServer(opts: WebServerOpts): Promise<{ server: Re
         const user = requireAuth();
         if (user === null) return;
         const chatId = segments[3];
-        const limit = Number(url.searchParams.get('limit') ?? 50);
+        const limitRaw = Number(url.searchParams.get('limit') ?? 50);
+        const limit = Number.isFinite(limitRaw) ? Math.min(Math.max(Math.trunc(limitRaw), 1), 200) : 50;
         const beforeIdRaw = url.searchParams.get('beforeId');
         const beforeId = beforeIdRaw === null ? undefined : Number(beforeIdRaw);
         if (!/^[A-Za-z0-9._-]{1,64}$/.test(chatId)) {
@@ -261,14 +260,26 @@ export async function createWebServer(opts: WebServerOpts): Promise<{ server: Re
         }
         res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-cache', connection: 'keep-alive' });
         let since = 0;
+        let closed = false;
+        let nullStrikes = 0;
+        req.on('close', () => {
+          closed = true;
+        });
+        res.on('close', () => {
+          closed = true;
+        });
         for (;;) {
+          if (closed) break;
           const st = await opStatus(runId);
           const snapshot = st.status === 200 ? (st.json as Record<string, unknown>) : null;
+          if (snapshot === null) nullStrikes += 1;
+          else nullStrikes = 0;
           const tail = await tailJobLog(stateRoot, runId, since);
           since = tail.size;
           const phase = snapshot?.phase ?? null;
           sseWrite(res, 'job', { runId, phase, round: snapshot?.round ?? null, step: snapshot?.step ?? null, logTail: tail.delta, size: tail.size });
-          if (phase === 'completed' || phase === 'failed') break;
+          // 终态（含暂停）或持续无快照（spawn 失败等）→ 收流
+          if (phase === 'completed' || phase === 'failed' || phase === 'paused' || nullStrikes >= 3) break;
           await new Promise((r2) => setTimeout(r2, JOB_POLL_MS));
         }
         res.end();
@@ -285,8 +296,13 @@ export async function createWebServer(opts: WebServerOpts): Promise<{ server: Re
           return;
         }
         const type = extname(p) === '.html' ? 'text/html; charset=utf-8' : 'text/markdown; charset=utf-8';
+        const stream = createReadStream(p);
+        stream.on('error', () => {
+          if (!res.headersSent) sendJson(res, 404, { error: 'not found' });
+          else res.end();
+        });
         res.writeHead(200, { 'content-type': type });
-        createReadStream(p).pipe(res);
+        stream.pipe(res);
         return;
       }
 
@@ -319,7 +335,13 @@ export async function createWebServer(opts: WebServerOpts): Promise<{ server: Re
     }
   });
 
-  await new Promise<void>((resolveListen) => server.listen(opts.port, host, resolveListen));
+  await new Promise<void>((resolveListen, rejectListen) => {
+    server.once('error', rejectListen);
+    server.listen(opts.port, host, () => {
+      server.removeListener('error', rejectListen);
+      resolveListen();
+    });
+  });
   const addr = server.address();
   const port = typeof addr === 'object' && addr !== null ? addr.port : opts.port;
   return { server, url: `http://${host}:${port}` };

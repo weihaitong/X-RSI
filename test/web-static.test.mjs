@@ -81,3 +81,13 @@ test('static tree contains no forbidden guard name', () => {
     assert.ok(!forbidden.test(text), `guard name found in ${f}`);
   }
 });
+
+test('client contract: chat.js reads history as json.messages and captures chatId frame', () => {
+  // 轻量契约冒烟：历史键与 chatId 首帧在客户端代码中的引用（防与服务端契约漂移）
+  const js = readFileSync(join(staticDir, 'chat.js'), 'utf8');
+  assert.ok(js.includes('page.messages'), 'history render reads messages key');
+  assert.ok(js.includes('json.messages'), 'history pagination reads messages key');
+  assert.ok(!js.includes('page.events') && !js.includes('json.events'), 'no stale events key');
+  assert.ok(js.includes('payload.chatId'), 'chatId captured from system frame');
+  assert.ok(js.includes('state.chatId = payload.chatId'), 'new chat stores server-assigned id');
+});
