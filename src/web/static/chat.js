@@ -139,8 +139,13 @@ function addBubble(kind, payload, target = timeline) {
     body.innerHTML = `<span class="tag">工具</span> ${md(`\`${payload.name}\``)}`;
     div.dataset.open = '0';
   } else if (kind === 'system') {
-    body.innerHTML = md(`**⚠ ${payload.error ?? ''}**`);
-    div.classList.add('alert');
+    if (payload.error) {
+      body.innerHTML = md(`**⚠ ${payload.error}**`);
+      div.classList.add('alert');
+    } else {
+      body.innerHTML = md(payload.note ?? '');
+      div.classList.add('note');
+    }
     div.dataset.open = '0';
   }
   div.appendChild(body);
@@ -210,9 +215,45 @@ function scrollBottom() {
 
 // ---------------------------------------------------------------- 发送消息
 
+// URL 意图拦截：纯网址或「打开/访问 <url>」→ 直接开浏览器（用户本人输入 = 用户意图，不经模型）
+const URL_ONLY_RE = /^https?:\/\/\S+$/i;
+const OPEN_INTENT_RE = /^(?:请|请帮我|帮我)?\s*(?:打开|访问)(?:网址|链接|这个链接|网站|下)?\s*(https?:\/\/\S+)/i;
+
+function extractOpenUrl(text) {
+  const t = text.trim();
+  if (URL_ONLY_RE.test(t)) return t;
+  const m = OPEN_INTENT_RE.exec(t);
+  return m ? m[1] : null;
+}
+
+async function maybeOpenUrl(text) {
+  const url = extractOpenUrl(text);
+  if (!url) return false;
+  window.open(url, '_blank', 'noopener'); // 必须在用户手势内同步调用
+  addBubble('user', { text });
+  addBubble('system', { note: `已在浏览器新标签页打开：${url}` });
+  try {
+    const { status, json } = await api('/api/chat/events', {
+      method: 'POST',
+      body: { chatId: state.chatId ?? undefined, kind: 'user', payload: { text } },
+    });
+    if (status === 200 && json.chatId) {
+      state.chatId = json.chatId;
+      await loadSessions();
+    }
+  } catch {
+    // 持久化失败不影响打开动作
+  }
+  return true;
+}
+
 async function send() {
   const text = $('#input').value.trim();
   if (!text || state.streaming) return;
+  if (await maybeOpenUrl(text)) {
+    $('#input').value = '';
+    return;
+  }
   state.streaming = true;
   $('#input').value = '';
   addBubble('user', { text });

@@ -9,7 +9,7 @@ import { dirname, extname, join } from 'node:path';
 import { resolveLlmRsiPath } from '../config.ts';
 import { checkOrigin, requireCsrf, issueSessionCookie, verifyBootToken, verifySessionCookie, type BootSecrets } from './auth.ts';
 import { resolveArtifact } from './artifacts.ts';
-import { listChats, readChatEvents, touchChat } from './history.ts';
+import { appendChatEvent, listChats, readChatEvents, touchChat } from './history.ts';
 import { tailJobLog } from './jobs.ts';
 import { opApprove, opDraft, opGate, opPlan, opRun, opResume, opStatus, validateRunId, type WebOpsCtx } from './ops.ts';
 import type { PiHub } from './pi-hub.ts';
@@ -147,6 +147,26 @@ export async function createWebServer(opts: WebServerOpts): Promise<{ server: Re
         const user = requireAuth();
         if (user === null) return;
         sendJson(res, 200, await listChats(stateRoot, user));
+        return;
+      }
+      if (req.method === 'POST' && path === '/api/chat/events') {
+        // 客户端本地动作（如打开网址）的持久化：不触发模型，只进聊天历史
+        const user = requireMutationGuard();
+        if (user === null) return;
+        const body = await readBody(req);
+        if (!body || !['user', 'system'].includes(String(body.kind)) || typeof body.payload !== 'object' || body.payload === null) {
+          sendJson(res, 400, { error: 'kind must be user|system with payload object' });
+          return;
+        }
+        const chatId = typeof body.chatId === 'string' && body.chatId ? body.chatId : randomUUID();
+        if (!/^[A-Za-z0-9._-]{1,64}$/.test(chatId)) {
+          sendJson(res, 400, { error: 'invalid chat-id' });
+          return;
+        }
+        const payload = body.payload as { text?: string };
+        await touchChat(stateRoot, user, chatId, typeof body.chatId === 'string' ? {} : { title: (payload.text ?? '链接').slice(0, 40) });
+        const seq = await appendChatEvent(stateRoot, chatId, user, { kind: body.kind as 'user' | 'system', payload });
+        sendJson(res, 200, { chatId, seq });
         return;
       }
       if (req.method === 'POST' && path === '/api/chat/messages') {

@@ -139,3 +139,13 @@ test('dreamgrad command: launcher and package bin entry exist', () => {
   const pkg = JSON.parse(readFileSync(join(repoRoot, 'package.json'), 'utf8'));
   assert.equal(pkg.bin.dreamgrad, './bin/dreamgrad', 'package bin entry registered');
 });
+
+test('URL open intent: client intercepts http(s) URLs and opens browser, scheme-guarded', () => {
+  const js = readFileSync(join(staticDir, 'chat.js'), 'utf8');
+  assert.ok(js.includes("window.open(url, '_blank', 'noopener')"), 'opens in new tab');
+  assert.ok(js.includes('extractOpenUrl(') && js.includes('maybeOpenUrl('), 'URL intent intercepted in send path');
+  assert.ok(js.includes('URL_ONLY_RE = /^https?'), 'only http/https schemes accepted');
+  assert.ok(js.includes('OPEN_INTENT_RE'), '「打开/访问 <url>」intent recognized');
+  assert.ok(!js.includes('file://'), 'no local file scheme');
+  assert.ok(js.includes('已在浏览器新标签页打开'), 'user feedback bubble on open');
+});

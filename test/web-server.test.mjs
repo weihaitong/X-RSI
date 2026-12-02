@@ -202,6 +202,29 @@ test('chat messages: SSE frames with v:1 envelope; history pagination shape', as
   assert.equal(hist.json.nextCursor === null || typeof hist.json.nextCursor === 'number', true);
 });
 
+test('chat events endpoint: appends client-side events (URL opens) to history', async () => {
+  const { srv, secrets } = await startServer();
+  const login = await req(`${srv.url}/api/auth/login`, { method: 'POST', body: { token: secrets.token }, csrf: false });
+  const cookie = cookieValue(login.cookies);
+  // 无 chatId → 服务端分配并回传
+  const r1 = await req(`${srv.url}/api/chat/events`, { method: 'POST', body: { kind: 'user', payload: { text: 'https://nfmc.pingan.com.cn/' } }, cookie });
+  assert.equal(r1.status, 200, r1.text);
+  const chatId = r1.json.chatId;
+  assert.ok(/^[0-9a-f-]{36}$/.test(chatId), 'chatId assigned');
+  assert.equal(typeof r1.json.seq, 'number');
+  // 同会话追加第二条，分页可见且顺序正确
+  const r2 = await req(`${srv.url}/api/chat/events`, { method: 'POST', body: { chatId, kind: 'user', payload: { text: 'https://example.com/' } }, cookie });
+  assert.equal(r2.status, 200);
+  const hist = await req(`${srv.url}/api/chat/sessions/${chatId}/messages?limit=50`, { cookie });
+  const texts = hist.json.messages.map((m) => m.payload.text);
+  assert.deepEqual(texts, ['https://nfmc.pingan.com.cn/', 'https://example.com/']);
+  // 未登录 → 401；非法 kind → 400
+  const anon = await req(`${srv.url}/api/chat/events`, { method: 'POST', body: { kind: 'user', payload: { text: 'x' } } });
+  assert.equal(anon.status, 401);
+  const badKind = await req(`${srv.url}/api/chat/events`, { method: 'POST', body: { chatId, kind: 'exec', payload: { text: 'x' } }, cookie });
+  assert.equal(badKind.status, 400);
+});
+
 test('chat messages without chatId: server assigns one and echoes it in first frame', async () => {
   const { srv, secrets } = await startServer();
   const login = await req(`${srv.url}/api/auth/login`, { method: 'POST', body: { token: secrets.token }, csrf: false });
