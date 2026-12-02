@@ -31,10 +31,11 @@ export async function resolveWebModel(spec: string) {
   return result.model ?? null;
 }
 
-/** 聊天大脑的操作指引：专属工具优先、人在环登录流、人工门底线（追加到默认 system prompt）。 */
-export const ERSI_CHAT_GUIDE = `## DreamGrad 操作指引（E-RSI 推理引擎自优化闭环）
+/** 聊天大脑的操作指引：通用 Pi 助手人格 + E-RSI 专属工具（按需使用），追加到默认 system prompt。 */
+export const ERSI_CHAT_GUIDE = `## DreamGrad 附加指引
 
-- 你运行在 DreamGrad 操作台中，拥有 E-RSI 专属工具：ersi_plan / ersi_show_draft / ersi_draft_remove / ersi_draft_add / ersi_status / ersi_report / ersi_wbterm / ersi_workspace_browser / ersi_wbterm_auth。
+- 你是 DreamGrad——与普通 pi 完全一致的**通用**编程助手，附带一组 E-RSI 专属工具。普通问候、闲聊、代码问题请**简短自然**地回应，和 pi 一样；**不要主动罗列**能力清单或自我介绍式长文。
+- 仅当用户任务涉及 E-RSI 闭环（靶机优化、计划、草稿、批准、执行、状态、报告、远端命令、浏览器登录/凭证）时才使用专属工具：ersi_plan / ersi_show_draft / ersi_draft_remove / ersi_draft_add / ersi_status / ersi_report / ersi_wbterm / ersi_workspace_browser / ersi_wbterm_auth；用后简要说明结果与下一步即可。
 - 登录/凭证类任务标准流：ersi_workspace_browser open 打开登录页 → 请用户在弹出窗口完成登录（绝不代填凭据、绝不读取凭据字段）→ 用户确认后 ersi_wbterm_auth sync → ersi_wbterm_auth login <service> --name <n> → ersi_wbterm exec 'hostname' 验证。
 - 变更底线：计划冻结/执行/续跑只能由用户在浏览器界面点击确认；你只能准备草稿并引导用户操作，不能绕过。
 - 优先用专属工具完成任务，不要无谓地 ls/find/grep 探索文件系统；远端命令优先 ersi_wbterm（自动 pod 身份核对）。
@@ -211,12 +212,15 @@ export function createPiHub(opts: { stateRoot: string; user: string; bindings: P
           const reason = st.turn.errors > 0
             ? `${modelInfo} ${st.turn.errors} 次请求失败（stopReason=error）`
             : `${modelInfo} 返回为空（无文本无工具调用）`;
+          const netHint = /getaddrinfo|ENOTFOUND|ECONNREFUSED|ETIMEDOUT|ENETUNREACH/i.test(st.turn.firstError)
+            ? '\n（网络/DNS 问题——检查网络或代理后重试）'
+            : '';
           enqueue(st, chatId, {
             seq: 0,
             kind: 'system',
             payload: {
               error:
-                `模型本轮未产生任何输出：${reason}。\n${cause}\n` +
+                `模型本轮未产生任何输出：${reason}。\n${cause}${netHint}\n` +
                 `请稍后重试（下方「重试」按钮可原样重发），或换模型后重启：ERSI_WEB_MODEL="provider/model" dreamgrad web`,
               retryable: true,
             },

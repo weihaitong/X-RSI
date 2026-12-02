@@ -176,6 +176,21 @@ test('resolveWebModel: unknown model resolves to null (falls back to default)', 
   assert.equal(await resolveWebModel('bogus-provider/definitely-not-a-model'), null);
 });
 
+test('network-error hint: DNS/connection failures get a network diagnosis line', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'ersi-pihub-7-'));
+  const record = [];
+  const hub = createPiHub({ stateRoot: root, user: 'admin', bindings: fakeBindings(record) });
+  const session = await hub.ensureChat('chat-1');
+  session.prompt = async () => {
+    session.emit({ type: 'message_end', message: { role: 'assistant', content: [], stopReason: 'error', errorMessage: 'Connection error.: getaddrinfo ENOTFOUND huu.dqy.ink', model: 'wizard-local/deepseek-v4.1-flash' } });
+    session.emit({ type: 'agent_settled' });
+  };
+  const events = [];
+  for await (const ev of hub.prompt('chat-1', 'hello')) events.push(ev);
+  const err = events.find((e) => e.kind === 'system');
+  assert.ok(err.payload.error.includes('网络/DNS'), 'network diagnosis surfaced for ENOTFOUND');
+});
+
 test('ERSI_CHAT_GUIDE anti-wandering rules: wbterm path known, no playwright scripts, no blind retries', () => {
   assert.ok(ERSI_CHAT_GUIDE.includes('$LLM_RSI/bin/wbterm'), 'wbterm location stated');
   assert.ok(ERSI_CHAT_GUIDE.includes('不要用 which/find'), 'no binary hunting');
@@ -186,4 +201,8 @@ test('ERSI_CHAT_GUIDE anti-wandering rules: wbterm path known, no playwright scr
   assert.ok(ERSI_CHAT_GUIDE.includes('files list'), 'wbterm subcommands listed');
   assert.ok(ERSI_CHAT_GUIDE.includes('files download'), 'wbterm file actions listed');
   assert.ok(ERSI_CHAT_GUIDE.includes('不要对未知子命令'), 'no blind --help probing');
+  // 人格：通用 Pi 助手，非 E-RSI 客服
+  assert.ok(ERSI_CHAT_GUIDE.includes('通用'), 'general assistant persona');
+  assert.ok(ERSI_CHAT_GUIDE.includes('不要主动罗列'), 'no unsolicited capability dump');
+  assert.ok(ERSI_CHAT_GUIDE.includes('简短自然'), 'casual replies stay short and natural');
 });
