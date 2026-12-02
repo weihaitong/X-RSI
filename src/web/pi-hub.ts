@@ -54,13 +54,14 @@ export type PiHub = {
 };
 
 /** SDK 事件 → 聊天事件投影；不识别的事件返回 null（前端忽略未知 kind 的扩展性原则）。 */
-function project(event: unknown): WebChatEvent | null {
+function project(event: unknown, toolNames: Map<string, string>): WebChatEvent | null {
   const e = event as {
     type: string;
     assistantMessageEvent?: { type: string; delta?: string };
     toolName?: string;
     toolCallId?: string;
     args?: unknown;
+    input?: unknown;
     content?: { type: string; text?: string }[];
   };
   const at = new Date().toISOString();
@@ -77,7 +78,9 @@ function project(event: unknown): WebChatEvent | null {
       .map((c) => c.text ?? '')
       .join('\n')
       .slice(0, 2000);
-    return { seq: 0, kind: 'tool', payload: { phase: 'result', toolCallId: e.toolCallId, text }, at };
+    const name = e.toolCallId ? toolNames.get(e.toolCallId) : undefined;
+    // input 为工具实参（含 runId 等），name 由 start 事件映射回填，供前端意图卡片定位操作对象
+    return { seq: 0, kind: 'tool', payload: { phase: 'result', toolCallId: e.toolCallId, name, text, input: e.input }, at };
   }
   // 完成标记 = agent_settled（整个 agent run 结束）；turn_end 每轮（含工具轮）都会发，不能当完成
   if (e.type === 'agent_settled') {
@@ -131,8 +134,11 @@ export function createPiHub(opts: { stateRoot: string; user: string; bindings: P
         noTools: 'builtin',
         tools: customTools.map((t) => t.name),
       });
+      const toolNames = new Map<string, string>();
       session.subscribe((event) => {
-        const projected = project(event);
+        const raw = event as { type?: string; toolName?: string; toolCallId?: string };
+        if (raw.type === 'tool_execution_start' && raw.toolName && raw.toolCallId) toolNames.set(raw.toolCallId, raw.toolName);
+        const projected = project(event, toolNames);
         if (!projected) return;
         const isDone = projected.kind === 'assistant' && (projected.payload as { done?: boolean }).done === true;
         enqueue(st, chatId, projected, isDone);

@@ -5,7 +5,8 @@
   "type": "module",
   "description": "E-RSI: Pi-backed closed-loop driver for llm-rsi inference engine parameter self-optimization.",
   "bin": {
-    "ersi": "./bin/ersi"
+    "ersi": "./bin/ersi",
+    "dreamgrad": "./bin/dreamgrad"
   },
   "scripts": {
     "test": "node --test \"test/*.test.mjs\"",

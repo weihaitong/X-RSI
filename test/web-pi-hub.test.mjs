@@ -116,6 +116,7 @@ test('tool events projected from SDK tool_execution_start / tool_result', async 
   assert.equal(start.payload.name, 'ersi_status');
   assert.ok(result, 'tool result projected');
   assert.equal(result.payload.text, 'running');
+  assert.equal(result.payload.name, 'ersi_status', 'tool name mapped back from start event');
   const done = events.filter((e) => e.kind === 'assistant' && e.payload.done);
   assert.equal(done.length, 1, 'done only at agent_settled');
 });

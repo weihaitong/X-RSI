@@ -185,17 +185,27 @@ function jobCard(runId) {
             logEl.textContent += payload.logTail;
             logEl.scrollTop = logEl.scrollHeight;
           }
+          // 窗口暂停 → 情境卡给「续跑」（意图驱动，非固定按钮）
+          if (payload.phase === 'paused' && !body.dataset.resumeShown) {
+            body.dataset.resumeShown = '1';
+            const actions = el('div', 'card-actions');
+            const btn = el('button', '', '续跑');
+            btn.addEventListener('click', () => void startJobOp('resume', runId));
+            actions.appendChild(btn);
+            body.appendChild(actions);
+          }
         }
       }
     } catch {
-      // 连接中断 → 可重试（v1 简单放弃，状态可经「状态」按钮查询）
+      // 连接中断 → 状态可经聊天「看下状态」查询
     }
   })();
   return card;
 }
 
 function scrollBottom() {
-  $('#main').scrollTop = $('#main').scrollHeight;
+  const wrap = $('#timeline-wrap');
+  wrap.scrollTop = wrap.scrollHeight;
 }
 
 // ---------------------------------------------------------------- 发送消息
@@ -241,10 +251,19 @@ async function send() {
         continue;
       }
       addBubble(kind, payload);
-      // 从 ersi_plan 工具卡提取 runId（自动填 action bar）
-      if (kind === 'tool' && payload.name === 'ersi_plan') {
-        const m = /runId=([A-Za-z0-9._-]+)/.exec(JSON.stringify(payload));
-        if (m) $('#run-id').value = m[1];
+      // 意图识别：工具完成后在对话流中给出情境操作卡片（批准/执行/报告）
+      if (kind === 'tool' && payload.phase === 'result') {
+        if (payload.name === 'ersi_plan' || /runId=([A-Za-z0-9._-]+)/.test(payload.text ?? '')) {
+          const m = /runId=([A-Za-z0-9._-]+)/.exec(payload.text ?? '');
+          const rid = m ? m[1] : null;
+          if (rid) {
+            state.runId = rid;
+            approveCard(rid);
+          }
+        } else if (payload.name === 'ersi_report') {
+          const rid = (payload.input && payload.input.runId) || state.runId;
+          if (rid) reportCard(rid);
+        }
       }
     }
   }
@@ -279,66 +298,78 @@ function renderHistory(page) {
 $('#load-earlier').addEventListener('click', async () => {
   if (!state.chatId || state.cursor === null) return;
   const { json } = await api(`/api/chat/sessions/${state.chatId}/messages?limit=50&beforeId=${state.cursor}`);
-  const scrollTopBefore = $('#main').scrollTop;
-  const heightBefore = $('#main').scrollHeight;
+  const scroller = $('#timeline-wrap');
+  const scrollTopBefore = scroller.scrollTop;
+  const heightBefore = scroller.scrollHeight;
   const wrap = el('div', 'history-page');
   for (const ev of json.messages) addBubble(ev.kind, ev.payload, wrap);
   while (wrap.firstChild) timeline.insertBefore(wrap.firstChild, timeline.firstChild);
-  $('#main').scrollTop = scrollTopBefore + ($('#main').scrollHeight - heightBefore);
+  scroller.scrollTop = scrollTopBefore + (scroller.scrollHeight - heightBefore);
   state.cursor = json.nextCursor;
   $('#load-earlier').classList.toggle('hidden', !json.hasMore);
 });
 
-// ---------------------------------------------------------------- 操作栏
+// ---------------------------------------------------------------- 情境操作卡片（意图驱动，非固定按钮）
+// 状态/报告由聊天意图经 Pi 工具完成（ersi_status / ersi_report）；
+// 批准/执行/续跑必须浏览器点击（HMAC 人工门），故以对话流中的情境卡片呈现。
 
-async function doOp(op) {
-  const runId = $('#run-id').value.trim();
-  if (!runId) {
-    addBubble('system', { error: '先填 run-id' });
-    return;
+function actionCard(runId, title, buttons) {
+  const body = el('div', 'card-body');
+  body.innerHTML = md(`**${title}** · \`${runId}\``);
+  const actions = el('div', 'card-actions');
+  for (const b of buttons) {
+    const btn = el('button', b.cls ?? '', b.label);
+    btn.addEventListener('click', b.onClick);
+    actions.appendChild(btn);
   }
+  body.appendChild(actions);
+  addCard('ops', `操作 · ${runId}`, body);
+}
+
+function approveCard(runId) {
+  actionCard(runId, '计划草稿已生成，请核实后批准', [
+    { label: '查看草稿并批准', onClick: () => void openDraftModal(runId) },
+  ]);
+}
+
+function runCard(runId) {
+  actionCard(runId, '计划已冻结', [
+    { label: '执行', cls: 'ok', onClick: () => void startJobOp('run', runId) },
+  ]);
+}
+
+function reportCard(runId) {
+  actionCard(runId, '报告已生成', [
+    { label: '打开报告', cls: 'secondary', onClick: () => window.open(`/api/artifacts/${runId}/SUMMARY.md`, '_blank') },
+  ]);
+}
+
+async function startJobOp(kind, runId) {
   state.runId = runId;
   if (state.busy) return;
   state.busy = true;
   try {
-    if (op === 'status') {
-      const { status, json } = await api(`/api/ops/status/${runId}`);
-      const body = el('div', 'card-body');
-      body.innerHTML = status === 200 ? md(`\`\`\`json\n${JSON.stringify(json, null, 2)}\n\`\`\``) : md(`**${json?.error ?? status}**`);
-      addCard('status', `状态 · ${runId}`, body);
-    } else if (op === 'draft') {
-      await openDraftModal(runId);
-    } else if (op === 'report') {
-      // 报告由聊天大脑经 ersi_report 工具生成，再开产物页
-      $('#input').value = `请为 run ${runId} 生成报告（调用 ersi_report，然后告诉我产物路径）。`;
-      $('#send').click();
-    } else if (op === 'run' || op === 'resume') {
-      const { status, json } = await api(`/api/plan/${runId}`);
-      if (status !== 200) {
-        addBubble('system', { error: json?.error ?? '读取计划失败' });
-        return;
-      }
-      const gate = await api('/api/ops/gate', { method: 'POST', body: { op, runId, payloadHash: json.payloadHash } });
-      if (gate.status !== 200) {
-        addBubble('system', { error: 'gate 换取失败' });
-        return;
-      }
-      const start = await api(`/api/ops/${op}`, { method: 'POST', body: { runId, gate: gate.json.gate } });
-      if (start.status !== 200) {
-        addBubble('system', { error: start.json?.error ?? '启动失败' });
-        return;
-      }
-      addBubble('assistant', { delta: `已发起 ${op}：${runId}` });
-      jobCard(runId);
+    const { status, json } = await api(`/api/plan/${runId}`);
+    if (status !== 200) {
+      addBubble('system', { error: json?.error ?? '读取计划失败' });
+      return;
     }
+    const gate = await api('/api/ops/gate', { method: 'POST', body: { op: kind, runId, payloadHash: json.payloadHash } });
+    if (gate.status !== 200) {
+      addBubble('system', { error: 'gate 换取失败' });
+      return;
+    }
+    const start = await api(`/api/ops/${kind}`, { method: 'POST', body: { runId, gate: gate.json.gate } });
+    if (start.status !== 200) {
+      addBubble('system', { error: start.json?.error ?? '启动失败' });
+      return;
+    }
+    addBubble('assistant', { delta: `已发起 ${kind}：${runId}` });
+    jobCard(runId);
   } finally {
     state.busy = false;
   }
 }
-
-document.querySelectorAll('#actionbar button[data-op]').forEach((b) => {
-  b.addEventListener('click', () => void doOp(b.dataset.op));
-});
 
 // ---------------------------------------------------------------- 批准流（内容绑定）
 
@@ -367,7 +398,8 @@ $('#modal-confirm').addEventListener('click', async () => {
     if (res.status === 200) {
       $('#modal').classList.add('hidden');
       addBubble('assistant', { delta: `已冻结：${res.json.digest} · 模式 ${res.json.mode} · 窗口 ${res.json.window.start}–${res.json.window.end}` });
-      $('#run-id').value = d.runId;
+      state.runId = d.runId;
+      runCard(d.runId); // 冻结完成 → 情境卡给出「执行」
     } else if (res.status === 409) {
       // 内容绑定失效：草稿在渲染后被改 → 重取重渲染强制重新确认
       await openDraftModal(d.runId);

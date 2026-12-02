@@ -106,7 +106,7 @@ test('theme: white minimal palette (light background, white panels)', () => {
   assert.ok(!/--bg:\s*#0f1216/i.test(css), 'dark theme removed');
 });
 
-test('layout: sidebar (history + new chat) left, composer at bottom of main', () => {
+test('layout: sidebar (history + new chat) left, composer fixed at bottom of main', () => {
   const html = readFileSync(join(staticDir, 'index.html'), 'utf8');
   const sidebarIdx = html.indexOf('id="sidebar"');
   const mainIdx = html.indexOf('id="main"');
@@ -118,5 +118,24 @@ test('layout: sidebar (history + new chat) left, composer at bottom of main', ()
   assert.ok(newChatIdx > sidebarIdx && newChatIdx < mainIdx, 'new chat button inside sidebar');
   const composerIdx = html.indexOf('id="composer"');
   const timelineIdx = html.indexOf('id="timeline"');
-  assert.ok(timelineIdx > mainIdx && composerIdx > timelineIdx, 'composer below timeline (bottom chat window)');
+  assert.ok(timelineIdx > mainIdx && composerIdx > timelineIdx, 'composer below timeline');
+  const mainEndIdx = html.indexOf('</main>');
+  assert.ok(composerIdx > timelineIdx && mainEndIdx > composerIdx, 'composer is the last element of main (fixed bottom)');
+  assert.ok(html.indexOf('id="timeline-wrap"') !== -1 && html.indexOf('id="timeline-wrap"') < timelineIdx, 'timeline wrapped in scroll container');
+});
+
+test('no explicit operation buttons: operations are chat-intent driven', () => {
+  const html = readFileSync(join(staticDir, 'index.html'), 'utf8');
+  assert.ok(!html.includes('id="actionbar"'), 'action bar removed');
+  assert.ok(!html.includes('data-op='), 'no fixed op buttons (状态/草稿/执行/续跑/报告)');
+  const js = readFileSync(join(staticDir, 'chat.js'), 'utf8');
+  assert.ok(!js.includes('addEventListener(\'click\', () => void doOp('), 'no actionbar handlers');
+  assert.ok(js.includes('approveCard') || js.includes('runCard'), 'contextual cards drive approve/run in the conversation flow');
+});
+
+test('dreamgrad command: launcher and package bin entry exist', () => {
+  const bin = readFileSync(join(repoRoot, 'bin', 'dreamgrad'), 'utf8');
+  assert.ok(bin.includes('src/cli.ts'), 'dreamgrad launcher runs the CLI entrypoint');
+  const pkg = JSON.parse(readFileSync(join(repoRoot, 'package.json'), 'utf8'));
+  assert.equal(pkg.bin.dreamgrad, './bin/dreamgrad', 'package bin entry registered');
 });

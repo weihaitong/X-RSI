@@ -58,11 +58,39 @@ test('non-loopback without token → exit 2 with reason', () => {
 });
 
 test('default port is 8376 when --port omitted', async () => {
-  const w = spawnWeb(['--token', 't-default', '--state-root', tmpStateRoot()]);
-  await w.wait();
-  assert.ok(w.log.stdout.includes('web console: http://127.0.0.1:8376'), w.log.stderr);
-  w.child.kill('SIGTERM');
-  await new Promise((r) => w.child.on('exit', r));
+  // 不实际绑定默认端口（可能与正在运行的实例冲突）：钉住常量与帮助文案
+  const { DEFAULT_WEB_PORT } = await import('../src/web/launch.ts');
+  assert.equal(DEFAULT_WEB_PORT, 8376);
+  const help = spawnSync(bin, ['web', '--help'], { encoding: 'utf8', env: { ...process.env, PATH: `${nodeDir}:/usr/bin:/bin` } });
+  assert.ok(help.stdout.includes('--port 8376'), 'help text names the default');
+});
+
+test('dreamgrad bin launches the web console', async () => {
+  const dreamgradBin = join(repoRoot, 'bin', 'dreamgrad');
+  const child = spawn(dreamgradBin, ['web', '--port', '0', '--token', 't-dg', '--state-root', tmpStateRoot()], {
+    encoding: 'utf8',
+    env: { ...process.env, ERSI_LLM_RSI: resolve(import.meta.dirname, 'fixtures/fake-llm-rsi'), PATH: `${nodeDir}:/usr/bin:/bin` },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let out = '';
+  child.stdout.on('data', (d) => {
+    out += d;
+  });
+  await new Promise((r) => {
+    const t = setInterval(() => {
+      if (out.includes('web console:') || child.exitCode !== null) {
+        clearInterval(t);
+        r();
+      }
+    }, 50);
+    setTimeout(() => {
+      clearInterval(t);
+      r();
+    }, 8000);
+  });
+  assert.ok(out.includes('web console: http://'), out);
+  child.kill('SIGTERM');
+  await new Promise((r) => child.on('exit', r));
 });
 
 test('configured token: server starts and login accepts it', async () => {
