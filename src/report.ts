@@ -65,15 +65,18 @@ export async function renderParetoHtml(runDir: string, llmRsiPath: string): Prom
     // 资产目录缺失 → 占位注释，HTML 仍可打开
   }
 
+  // XSS 防护：runId 出 HTML 文本 → 转义；labels 入内联 script → JSON 中 < 转 <（防 </script> 截断）
+  const escapeHtml = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  const jsSafe = (v: unknown) => JSON.stringify(v).replace(/</g, '\\u003c');
   const html = [
     '<!doctype html>',
     '<html><head><meta charset="utf-8"><title>E-RSI Pareto</title></head>',
     '<body>',
-    `<h1>E-RSI Pareto — ${state.runId}</h1>`,
+    `<h1>E-RSI Pareto — ${escapeHtml(state.runId)}</h1>`,
     '<canvas id="pareto" width="900" height="400"></canvas>',
     `<script>${chartJs}</script>`,
     '<script>',
-    `const labels = ${JSON.stringify(labels)};`,
+    `const labels = ${jsSafe(labels)};`,
     'new Chart(document.getElementById("pareto"), {',
     '  type: "line",',
     '  data: {',

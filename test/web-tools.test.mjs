@@ -1,7 +1,7 @@
 // 工具注册表 + draft 行级变换 + jail 读工具（根目录限制）。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { loadProfile } from '../src/config.ts';
@@ -80,4 +80,37 @@ test('ersiToolRegistry: six tools with schemas and execute functions', () => {
     assert.ok(t.parameters, `${t.name} has parameters schema`);
     assert.equal(typeof t.execute, 'function', `${t.name} has execute`);
   }
+});
+
+test('ersi_plan respects the global op lock when stateRoot is provided', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'ersi-planlock-'));
+  const { acquireOpLock } = await import('../src/web/jobs.ts');
+  const lock = await acquireOpLock(root, 'job', 'r1', process.pid); // 活 pid 占锁
+  assert.equal(lock.ok, true);
+  const tools = ersiToolRegistry({ stateRoot: root });
+  const planTool = tools.find((t) => t.name === 'ersi_plan');
+  const r = await planTool.execute('t1', { target: 'dsv41flash', maxRounds: 3 }, undefined, undefined, undefined);
+  assert.equal(r.isError, true);
+  assert.ok(r.content[0].text.includes('lock'), 'plan blocked by global lock');
+});
+
+test('ersi_draft_add persists the candidate into candidates.draft.json', async () => {
+  const runId = '20261202-060000-tools';
+  const runDir = join(fakeRoot, 'experiments', runId);
+  mkdirSync(runDir, { recursive: true });
+  writeFileSync(
+    join(runDir, 'candidates.draft.json'),
+    JSON.stringify({ target: 'dsv41flash', maxRounds: 2, workload: join(runDir, 'workload.json'), candidates: [candidate] }),
+  );
+  writeFileSync(join(runDir, 'candidates.draft.md'), '- ✅ c1 --max-num-seqs=224（prefill）— t\n');
+  writeFileSync(join(runDir, 'workload.json'), '{}');
+  process.env.ERSI_LLM_RSI = fakeRoot;
+  const tools = ersiToolRegistry();
+  const add = tools.find((t) => t.name === 'ersi_draft_add');
+  const r = await add.execute('t1', { runId, id: 'c2', delta: '--max-num-batched-tokens=8192', pod: 'prefill', rationale: 't' }, undefined, undefined, undefined);
+  assert.ok(!r.isError, JSON.stringify(r.content));
+  const draft = JSON.parse(readFileSync(join(runDir, 'candidates.draft.json'), 'utf8'));
+  assert.deepEqual(draft.candidates.map((c) => c.id), ['c1', 'c2'], 'draft.json contains added candidate');
+  const md = readFileSync(join(runDir, 'candidates.draft.md'), 'utf8');
+  assert.ok(md.includes('✅ c2'), 'md line added');
 });

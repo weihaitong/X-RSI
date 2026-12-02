@@ -123,13 +123,14 @@ function draftRunDir(runId: string): string {
 }
 
 /** 六个闭环工具；写文件只经 draft 变换，任何工具都不能碰 plan.json/approval.json。 */
-export function ersiToolRegistry(): ToolDefinition[] {
+export function ersiToolRegistry(opts: { stateRoot?: string } = {}): ToolDefinition[] {
+  const { stateRoot } = opts;
   return [
     defineTool({
       name: 'ersi_plan',
       label: '提计划',
       description:
-        '对指定靶机执行观测并生成候选计划草稿（复用 E-RSI plan 流程，Pi 提议）。草稿落 experiments/<run-id>/candidates.draft.md，冻结前需人工在浏览器批准。',
+        '对指定靶机执行观测并生成候选计划草稿（复用 E-RSI plan 流程，Pi 提议）。草稿落 experiments/<run-id>/candidates.draft.md，冻结前需人工在浏览器批准。执行期间持有全局操作锁（与 job 互斥）。',
       promptSnippet: 'Propose a parameter-optimization plan draft for a target',
       parameters: Type.Object({
         target: Type.String(),
@@ -137,11 +138,23 @@ export function ersiToolRegistry(): ToolDefinition[] {
         maxRounds: Type.Optional(Type.Number()),
       }),
       execute: async (_id, params) => {
+        let lockToken: string | null = null;
         try {
+          if (stateRoot) {
+            const { acquireOpLock, releaseOpLock } = await import('./jobs.ts');
+            const lock = await acquireOpLock(stateRoot, 'plan', '-', process.pid);
+            if (!lock.ok) return { content: [{ type: 'text' as const, text: `ersi_plan blocked: another operation holds the global lock (${lock.holder})` }], details: undefined, isError: true };
+            lockToken = lock.token;
+          }
           const res = await opsPlan({ target: params.target, piMode: true, workload: params.workload, maxRounds: params.maxRounds ?? 3 });
           return okResult([`计划草稿已生成（runId=${res.runId}）`, ...res.logs].join('\n'));
         } catch (e) {
           return errResult('ersi_plan failed', e);
+        } finally {
+          if (stateRoot && lockToken) {
+            const { releaseOpLock } = await import('./jobs.ts');
+            await releaseOpLock(stateRoot, lockToken);
+          }
         }
       },
     }),
@@ -206,8 +219,12 @@ export function ersiToolRegistry(): ToolDefinition[] {
             rationale: params.rationale,
           };
           const r = transformDraftAdd(d.md, candidate, profile, yamlText);
-          if (r.error) return { content: [{ type: 'text', text: `ersi_draft_add rejected: ${r.error}` }], details: undefined, isError: true };
-          await writeDraftMd(draftRunDir(params.runId), r.md);
+          if (r.error) return { content: [{ type: 'text' as const, text: `ersi_draft_add rejected: ${r.error}` }], details: undefined, isError: true };
+          const runDir = draftRunDir(params.runId);
+          await writeDraftMd(runDir, r.md);
+          // 同步持久化到 draft.json：approve 以 draft.json 候选集为准，否则新增候选永远进不了冻结计划
+          const next = { ...d.draft, candidates: [...d.draft.candidates, candidate] };
+          await atomicWrite(join(runDir, 'candidates.draft.json'), `${JSON.stringify(next, null, 2)}\n`);
           return okResult(`added: ${candidate.id} ${candidate.delta}（${candidate.pod}）`);
         } catch (e) {
           return errResult('ersi_draft_add failed', e);

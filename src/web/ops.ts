@@ -15,6 +15,7 @@ import { startJob } from './jobs.ts';
 export const GATE_TTL_MS = 10 * 60_000;
 
 export function validateRunId(runId: string): boolean {
+  if (runId === '.' || runId === '..') return false;
   return /^[A-Za-z0-9._-]{1,100}$/.test(runId);
 }
 
@@ -132,9 +133,15 @@ async function startJobEndpoint(ctx: WebOpsCtx, kind: 'run' | 'resume', body: { 
   if (gateCheck) return gateCheck;
   try {
     const plan = readPlan(resolveLlmRsiPath(), body.runId);
-    const { pid } = await startJob(ctx.stateRoot, { runId: body.runId, kind, auto: plan.mode === 'auto', spawnImpl: ctx.spawnImpl });
+    if (plan.mode !== 'auto') {
+      return { status: 400, json: { error: 'per-round (production) mode is not supported in web v1 — isolated auto targets only' } };
+    }
+    const { pid } = await startJob(ctx.stateRoot, { runId: body.runId, kind, auto: true, spawnImpl: ctx.spawnImpl });
     return { status: 200, json: { runId: body.runId, pid } };
   } catch (e) {
+    if (e instanceof Error && e.message.includes('global lock')) {
+      return { status: 409, json: { error: e.message } };
+    }
     return mapOpsError(e);
   }
 }
