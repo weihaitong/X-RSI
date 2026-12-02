@@ -112,8 +112,34 @@ $('#show-more').addEventListener('click', async () => {
   $('#show-more').classList.add('hidden');
 });
 
-/** 渲染会话列表（loadSessions 前 10 与展开更多共用）；每行 = 标题 + ⋯ 菜单按钮（不抢行点击）。 */
+/** 距今相对时间：刚刚 / N分钟 / N小时 / N天 / N个月 / N年（照外部工作台会话行）。 */
+function formatRelativeSessionTime(value, now = Date.now()) {
+  const t = new Date(value).getTime();
+  if (!Number.isFinite(t)) return '';
+  const minutes = Math.floor(Math.max(0, now - t) / 60000);
+  if (minutes < 1) return '刚刚';
+  if (minutes < 60) return `${minutes}分钟`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours}小时`;
+  const days = Math.floor(hours / 24);
+  if (days < 30) return `${days}天`;
+  const months = Math.floor(days / 30);
+  if (months < 12) return `${months}个月`;
+  return `${Math.floor(months / 12)}年`;
+}
+
+/** 完整时间（悬浮 title 展示）。 */
+function formatExactSessionTime(value) {
+  const d = new Date(value);
+  if (!Number.isFinite(d.getTime())) return '时间未知';
+  return d.toLocaleString('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' });
+}
+
+let lastSessionList = []; // 最近一次渲染的列表：相对时间 60s 定时刷新用
+
+/** 渲染会话列表（loadSessions 前 10 与展开更多共用）；每行 = 标题 + 相对时间 + ⋯ 菜单按钮。 */
 function renderSessionList(list) {
+  lastSessionList = list;
   const ul = $('#session-list');
   ul.textContent = '';
   for (const c of list) {
@@ -121,6 +147,10 @@ function renderSessionList(list) {
     li.dataset.chatId = c.chatId;
     li.dataset.createdAt = c.createdAt;
     li.appendChild(el('span', 'session-title', c.title));
+    const time = el('time', 'session-time', formatRelativeSessionTime(c.updatedAt));
+    time.dateTime = c.updatedAt;
+    time.title = formatExactSessionTime(c.updatedAt);
+    li.appendChild(time);
     const more = el('button', 'session-more', '⋯');
     more.type = 'button';
     more.title = '更多操作';
@@ -134,10 +164,52 @@ function renderSessionList(list) {
       openSessionMenu(c, more);
     });
     li.appendChild(more);
-    li.addEventListener('click', () => openChat(c.chatId, c.createdAt));
+    li.addEventListener('click', () => {
+      closeSessionHover();
+      openChat(c.chatId, c.createdAt);
+    });
+    li.addEventListener('pointerenter', () => openSessionHover(c, li));
+    li.addEventListener('pointerleave', () => {
+      clearTimeout(hoverLeaveTimer);
+      hoverLeaveTimer = setTimeout(closeSessionHover, 120); // 留 120ms 给指针进入卡片
+    });
     ul.appendChild(li);
   }
 }
+
+// 相对时间定时刷新（刚刚 → N分钟 的推移）
+setInterval(() => {
+  for (const timeEl of $('#session-list').querySelectorAll('.session-time')) {
+    const chatId = timeEl.closest('.session')?.dataset.chatId;
+    const c = lastSessionList.find((x) => x.chatId === chatId);
+    if (c) timeEl.textContent = formatRelativeSessionTime(c.updatedAt);
+  }
+}, 60000);
+
+// ---------------------------------------------------------------- 会话行悬浮预览
+// 悬浮行右侧弹出小卡：第一条命令（两行截断）+ 时间；移入卡片保持、移出/外点/滚动/Escape 关闭。
+
+let hoverLeaveTimer = null;
+
+function openSessionHover(c, anchor) {
+  clearTimeout(hoverLeaveTimer);
+  const card = $('#session-hover');
+  card.textContent = '';
+  card.appendChild(el('div', 'session-hover-text', c.firstMessage || c.title));
+  card.appendChild(el('div', 'session-hover-time', `${formatRelativeSessionTime(c.updatedAt)} · ${formatExactSessionTime(c.updatedAt)}`));
+  card.classList.remove('hidden');
+  const rect = anchor.getBoundingClientRect();
+  card.style.top = `${Math.max(8, Math.min(rect.top, window.innerHeight - 96))}px`;
+  card.style.left = `${Math.min(rect.right + 8, window.innerWidth - 300)}px`;
+}
+
+function closeSessionHover() {
+  clearTimeout(hoverLeaveTimer);
+  $('#session-hover').classList.add('hidden');
+}
+
+$('#session-hover').addEventListener('pointerenter', () => clearTimeout(hoverLeaveTimer));
+$('#session-hover').addEventListener('pointerleave', closeSessionHover);
 
 // ---------------------------------------------------------------- 会话行菜单
 // 共享 popover：⋯ 按钮定位（getBoundingClientRect + 视口夹紧）；
@@ -229,12 +301,17 @@ document.addEventListener('mousedown', (e) => {
   // 跳过 ⋯ 按钮自身：其 click 处理器负责开合切换（mousedown 先于 click 会先关再开）
   if (e.target.closest('.session-more')) return;
   if (sessionMenu.chat && !$('#session-menu').contains(e.target)) closeSessionMenu();
+  if (!$('#session-hover').contains(e.target)) closeSessionHover();
 });
 window.addEventListener('scroll', () => {
   if (sessionMenu.chat) closeSessionMenu();
+  closeSessionHover();
 }, true);
 window.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape') closeSessionMenu();
+  if (e.key === 'Escape') {
+    closeSessionMenu();
+    closeSessionHover();
+  }
 });
 
 function resetToNewChat() {

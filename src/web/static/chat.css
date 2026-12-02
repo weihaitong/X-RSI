@@ -103,20 +103,49 @@ body {
   padding: 10px 12px;
   cursor: pointer;
   border-top: 1px solid var(--border);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
   font-size: 13px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
 }
 .session:hover { background: var(--accent-soft); }
 /* 会话行 ⋯ 菜单按钮：hover 显现，不抢行点击 */
 .session { position: relative; }
 .session-title {
-  display: block;
-  padding-right: 26px;
+  flex: 1;
+  min-width: 0; /* flex 子项默认 min-width:auto 会撑破省略号 */
   overflow: hidden;
   text-overflow: ellipsis;
+  white-space: nowrap;
 }
+/* 行右侧相对时间：右侧留出 ⋯ 悬浮让位区 */
+.session-time {
+  flex-shrink: 0;
+  font-size: 11px;
+  color: var(--muted);
+  padding-right: 26px;
+}
+/* 悬浮预览卡：第一条命令（两行截断）+ 时间 */
+#session-hover {
+  position: fixed;
+  z-index: 50;
+  width: 288px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  box-shadow: var(--shadow);
+  padding: 10px 12px;
+}
+#session-hover .session-hover-text {
+  font-size: 13px;
+  line-height: 1.5;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-all;
+}
+#session-hover .session-hover-time { margin-top: 6px; font-size: 11px; color: var(--muted); }
 #sidebar .session-more {
   position: absolute;
   right: 6px;

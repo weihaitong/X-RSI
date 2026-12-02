@@ -415,3 +415,18 @@ test('session row: long title keeps ellipsis in the new row layout', () => {
   assert.ok(/.session-title\s*\{[^}]*overflow:\s*hidden/.test(css), 'title span clips with overflow hidden');
   assert.ok(/.session-title\s*\{[^}]*text-overflow:\s*ellipsis/.test(css), 'title span keeps ellipsis');
 });
+
+test('session row: relative time per row + hover preview card with first message', () => {
+  const js = readFileSync(join(staticDir, 'chat.js'), 'utf8');
+  const html = readFileSync(join(staticDir, 'index.html'), 'utf8');
+  const css = readFileSync(join(staticDir, 'chat.css'), 'utf8');
+  assert.ok(js.includes('formatRelativeSessionTime('), 'relative time formatter');
+  assert.ok(js.includes('刚刚') && js.includes('分钟') && js.includes('小时'), 'relative time tiers (just-now/minutes/hours)');
+  assert.ok(js.includes('firstMessage'), 'first message consumed from sessions list');
+  assert.ok(js.includes('session-hover'), 'hover preview card logic');
+  assert.ok(js.includes('getBoundingClientRect') && js.includes('Math.min'), 'hover card anchored + viewport-clamped');
+  assert.ok(js.includes('60000'), 'time refresh interval');
+  assert.ok(html.includes('id="session-hover"'), 'shared hover card element');
+  assert.ok(css.includes('.session-time') && css.includes('.session-hover'), 'time + hover card styles');
+  assert.ok(css.includes('-webkit-line-clamp'), 'first-message preview clamped to lines');
+});
