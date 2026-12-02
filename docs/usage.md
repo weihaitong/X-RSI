@@ -113,5 +113,6 @@ dreamgrad web --host 0.0.0.0 --port 8376 --token <t>   # 远端（C）部署，�
 - **安全底线不变**：计划冻结/执行/续跑仍必须浏览器点击（HMAC 人工门），模型无法自行触发；
   job 路径 podguard 照旧；CLI 每轮 digest 复验兜底。
 - 输入纯网址或「打开 <网址>」会在浏览器新标签页直接打开（用户意图本地拦截，不经模型），并记入聊天历史。
+- **工作区浏览器 + wbterm 凭证同步**（人在环登录流）：说「打开 https://nfmc.pingan.com.cn/ 并导入凭证到 wbterm」→ agent 用 `ersi_workspace_browser` 在工作区浏览器（CDP Chrome，专用 profile）打开登录页（未运行会自动拉起可见窗口）→ **你在该窗口完成 RAM 企业账号/MFA 登录** → 说「登录好了」→ agent 依次 `ersi_wbterm_auth sync`（校验+attach，verdict 可见）→ `ersi_wbterm_auth login <service> --name ...` 签发 Workbench 会话。agent 绝不代填凭据、不回显 cookie 值。
 - 执行是异步 job（复用 CLI 路径，detached）：web 服务重启不影响夜间任务，进度经执行卡实时尾随。
 - 状态根默认 `~/.local/state/ersi/`（`ERSI_STATE_ROOT` 或 `--state-root` 覆盖）；A→C 迁移见 [web-migration.md](web-migration.md)。
