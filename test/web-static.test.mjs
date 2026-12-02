@@ -143,15 +143,15 @@ test('dreamgrad command: launcher and package bin entry exist', () => {
 
 test('tool process collapse: action labels describe what is being done, not tool names', () => {
   const js = readFileSync(join(staticDir, 'chat.js'), 'utf8');
-  assert.ok(js.includes('<details'), 'native details element used for collapse');
+  assert.ok(js.includes("el('details'"), 'native details element used for collapse');
   assert.ok(js.includes('工具过程'), 'group summary label');
   assert.ok(js.includes('toolGroup'), 'turn-grouped tool folding logic');
   assert.ok(!js.includes("addBubble('tool'"), 'no standalone tool bubble rendering');
   // 动作标签：体现「正在做什么」（参考运行命令/思考/完成形态），而非工具名
-  assert.ok(js.includes('TOOL_LABELS'), 'action label mapping exists');
-  assert.ok(js.includes("bash: '运行命令'"), 'bash → 运行命令');
-  assert.ok(js.includes("ersi_wbterm: '远端命令'"), 'ersi_wbterm → 远端命令');
-  assert.ok(js.includes("read: '阅读文件'"), 'read → 阅读文件');
+  assert.ok(js.includes('TOOL_META'), 'action label mapping exists');
+  assert.ok(js.includes("label: '运行命令'"), 'bash → 运行命令');
+  assert.ok(js.includes("label: '远端命令'"), 'ersi_wbterm → 远端命令');
+  assert.ok(js.includes("label: '阅读文件'"), 'read → 阅读文件');
   assert.ok(js.includes('完成'), 'done status per step');
   assert.ok(js.includes('进行中'), 'in-progress status per step');
   assert.ok(!js.includes('最近：${toolGroup.last}'), 'summary no longer shows raw tool names');
@@ -203,6 +203,27 @@ test('stream-safe markdown: raw text accumulated, whole body re-rendered per del
   const js = readFileSync(join(staticDir, 'chat.js'), 'utf8');
   assert.ok(js.includes('_raw'), 'raw markdown accumulation');
   assert.ok(!js.includes('innerHTML += md('), 'no per-chunk markdown parsing (breaks tables/code fences)');
+});
+
+test('reference-style process display: 执行了命令 header, 已完成 footer, icon + smart description', () => {
+  const js = readFileSync(join(staticDir, 'chat.js'), 'utf8');
+  assert.ok(js.includes('执行了命令'), 'group header text');
+  assert.ok(js.includes('已完成 · 用时'), 'turn completion footer with duration');
+  assert.ok(js.includes('describeCommand('), 'smart command description');
+  assert.ok(js.includes('列出'), 'ls → 列出 template');
+  assert.ok(js.includes('💭'), 'thinking icon');
+  assert.ok(js.includes('⌨'), 'run-command icon');
+  assert.ok(js.includes('🛰'), 'remote-command icon');
+  assert.ok(js.includes('addThinkingEntry('), 'thinking as independent entries');
+});
+
+test('collapse glyphs: plain chevron > rotating to v, all collapsibles default-collapsed', () => {
+  const css = readFileSync(join(staticDir, 'chat.css'), 'utf8');
+  const js = readFileSync(join(staticDir, 'chat.js'), 'utf8');
+  assert.ok(css.includes("content: '>'"), 'simple chevron glyph');
+  assert.ok(css.includes('rotate(90deg)'), 'chevron rotates when open');
+  assert.ok(!css.includes('▸') && !js.includes('▸'), 'no fancy triangle glyphs');
+  assert.ok(js.includes('tool-think') && js.includes('tool-step'), 'thinking + command steps are details (collapsed by default)');
 });
 
 test('no hidden overflow: always-visible scrollbars, wide tables scroll horizontally, step details uncapped', () => {

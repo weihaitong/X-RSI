@@ -31,6 +31,7 @@ export const ERSI_CHAT_GUIDE = `## DreamGrad 操作指引（E-RSI 推理引擎�
 - 环境事实：wbterm 二进制在 \$LLM_RSI/bin/wbterm（LLM_RSI 环境变量指向 llm-rsi 仓库，默认 ../llm-rsi）；**不要用 which/find 找它**，直接用或走 ersi_wbterm / ersi_wbterm_auth。
 - 浏览器/CDP/凭证操作一律用 ersi_workspace_browser 与 ersi_wbterm_auth（内部已封装 CDP 与 sync）；**不要自己写 playwright/puppeteer/CDP 脚本**。
 - 行动纪律：动手前先想清楚（必要时先 status 确认）；同一命令失败先分析原因，**不要连续盲目重试**。
+- wbterm 常用子命令：exec（远端执行）、files list / files download（远端文件）、auth sync / auth status（凭证）、login <service> --name <n>、use <n>、open <url>、doctor（自检）。**不要对未知子命令 --help 盲试**。
 - 答复规范：**最终答复必须用 markdown 结构化**——分节标题（##）、有序/无序列表、数据用表格、命令与路径用代码块；**禁止大段裸文本**。
 - 回复简洁，用中文。`;
 
