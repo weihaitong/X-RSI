@@ -540,6 +540,8 @@ function buildChoiceCard(spec, prev) {
 function bodyElOf(node) {
   return node.closest('.body') ?? timeline;
 }
+
+function addCard(cls, title, bodyNode) {
   const card = el('div', `card ${cls}`);
   card.appendChild(el('div', 'card-head', title));
   card.appendChild(bodyNode);

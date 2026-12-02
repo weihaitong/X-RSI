@@ -1,6 +1,7 @@
 // 静态前端：路由、Content-Type、穿越防护、守卫名扫描。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -341,4 +342,10 @@ test('choice cards: choices fenced JSON renders clickable options, falls back to
 test('history: empty done event renders no empty bubble', () => {
   const js = readFileSync(join(staticDir, 'chat.js'), 'utf8');
   assert.ok(js.includes('不渲染空气泡'), 'empty done guard present');
+});
+
+test('chat.js parses as an ES module (syntax error = blank page guard)', () => {
+  const src = readFileSync(join(staticDir, 'chat.js'), 'utf8');
+  const r = spawnSync(process.execPath, ['--check', '--input-type=module'], { input: src, encoding: 'utf8' });
+  assert.equal(r.status, 0, `chat.js syntax error:\n${r.stderr}`);
 });
