@@ -304,3 +304,31 @@ test('jobs SSE: emits phase frame and closes on terminal', async () => {
   assert.equal(frames[0].kind, 'job');
   assert.equal(frames[0].payload.phase, 'completed');
 });
+
+test('open mode (loopback no-token): APIs reachable without cookie; CSRF/Origin guards kept', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'ersi-srv-open-'));
+  const secrets = newBootSecrets();
+  const deps = { hub: fakeHub(), spawnImpl: () => ({ pid: 99999, unref() {} }) };
+  const srv = await createWebServer({ stateRoot: root, secrets, host: '127.0.0.1', port: 0, deps, openMode: true });
+  openServers.push(srv.server);
+  const sessions = await fetch(`${srv.url}/api/chat/sessions`);
+  assert.equal(sessions.status, 200, 'sessions reachable without session cookie');
+  const noCsrf = await fetch(`${srv.url}/api/chat/events`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ kind: 'user', payload: { text: 'x' } }),
+  });
+  assert.equal(noCsrf.status, 403, 'CSRF header still required in open mode');
+  const badOrigin = await fetch(`${srv.url}/api/chat/events`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-requested-with': CSRF, origin: 'https://evil.example' },
+    body: JSON.stringify({ kind: 'user', payload: { text: 'x' } }),
+  });
+  assert.equal(badOrigin.status, 403, 'cross-origin mutation still rejected in open mode');
+  const ok = await fetch(`${srv.url}/api/chat/events`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-requested-with': CSRF },
+    body: JSON.stringify({ kind: 'user', payload: { text: 'x' } }),
+  });
+  assert.equal(ok.status, 200, 'same-origin mutation with CSRF header passes in open mode');
+});

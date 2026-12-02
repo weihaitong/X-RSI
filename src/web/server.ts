@@ -31,6 +31,8 @@ export type WebServerOpts = {
   host: string;
   port: number;
   deps: WebServerDeps;
+  /** 免登录模式：loopback + 未配置 token 时由 launch 层开启；CSRF/Origin 校验仍然生效。 */
+  openMode?: boolean;
 };
 
 type Json = Record<string, unknown>;
@@ -80,7 +82,7 @@ function sseWrite(res: ServerResponse, kind: string, payload: unknown): void {
 }
 
 export async function createWebServer(opts: WebServerOpts): Promise<{ server: ReturnType<typeof createServer>; url: string }> {
-  const { stateRoot, secrets, host, deps } = opts;
+  const { stateRoot, secrets, host, deps, openMode } = opts;
   const now = deps.now ?? (() => Date.now());
   const opsCtx: WebOpsCtx = { stateRoot, secrets, now, spawnImpl: deps.spawnImpl };
 
@@ -96,7 +98,8 @@ export async function createWebServer(opts: WebServerOpts): Promise<{ server: Re
         }
       });
 
-      const sessionUser = (): string | null => verifySessionCookie(secrets.cookieKey, parseCookies(req)[COOKIE_NAME], now());
+      // open 模式（loopback 无 token）：身份固定 admin，免登录；CSRF/Origin 校验照常
+      const sessionUser = (): string | null => (openMode ? 'admin' : verifySessionCookie(secrets.cookieKey, parseCookies(req)[COOKIE_NAME], now()));
       const requireAuth = (): string | null => {
         const user = sessionUser();
         if (user === null) {
