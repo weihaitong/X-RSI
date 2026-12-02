@@ -372,3 +372,26 @@ test('chat delete: meta + JSONL removed; recreated chatId restarts at seq 1', as
   const re = await req(`${srv.url}/api/chat/events`, { method: 'POST', body: { chatId: 'c1', kind: 'user', payload: { text: 'x' } }, cookie });
   assert.equal(re.json.seq, 1, 'same chatId recreated starts at seq 1 (seqCache cleared)');
 });
+
+test('chat sessions list: firstMessage from JSONL first line, truncated to 120, falls back to title', async () => {
+  const { srv, secrets, root } = await startServer();
+  const login = await req(`${srv.url}/api/auth/login`, { method: 'POST', body: { token: secrets.token }, csrf: false });
+  const cookie = cookieValue(login.cookies);
+  // c1：第一条消息即 firstMessage
+  await req(`${srv.url}/api/chat/events`, { method: 'POST', body: { chatId: 'c1', kind: 'user', payload: { text: '帮我优化 prefill 参数' } }, cookie });
+  // c2：超长首条消息 → 截 120 字
+  await req(`${srv.url}/api/chat/events`, { method: 'POST', body: { chatId: 'c2', kind: 'user', payload: { text: '长'.repeat(300) } }, cookie });
+  const list = await req(`${srv.url}/api/chat/sessions`, { cookie });
+  assert.equal(list.status, 200);
+  const c1 = list.json.find((c) => c.chatId === 'c1');
+  assert.equal(c1.firstMessage, '帮我优化 prefill 参数', 'first event text served as firstMessage');
+  const c2 = list.json.find((c) => c.chatId === 'c2');
+  assert.equal(c2.firstMessage.length, 120, 'firstMessage capped at 120 chars');
+  assert.ok(c2.firstMessage.startsWith('长'.repeat(120)), 'capped prefix preserved');
+  // c3：meta 在而 JSONL 被外部删除 → 回退标题
+  await req(`${srv.url}/api/chat/events`, { method: 'POST', body: { chatId: 'c3', kind: 'user', payload: { text: 'x' } }, cookie });
+  rmSync(join(root, 'web', 'chats', 'admin', 'c3.jsonl'));
+  const after = await req(`${srv.url}/api/chat/sessions`, { cookie });
+  const c3 = after.json.find((c) => c.chatId === 'c3');
+  assert.equal(c3.firstMessage, c3.title, 'missing JSONL falls back to title');
+});

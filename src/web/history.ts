@@ -2,7 +2,7 @@
 // 事件按 seq 自增；分页按 seq 倒序取页（limit + beforeId 游标）。
 // 聊天会话元数据（列表/标题）落 web index.json。
 
-import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { loadWebIndex, saveWebIndex, webDirs, type ChatMeta } from './webstate.ts';
 
@@ -90,11 +90,39 @@ export async function touchChat(
   await saveWebIndex(stateRoot, index);
 }
 
-export async function listChats(stateRoot: string, user: string): Promise<ChatMeta[]> {
+/** 会话列表预览行：会话元数据 + 第一条消息（侧栏悬浮预览用）。 */
+export type ChatPreview = ChatMeta & { firstMessage: string };
+
+/** 读 JSONL 首行（只读前 4KB）的事件文本；文件缺失/解析失败/首行超缓冲 → 回退 fallback。 */
+function firstEventText(stateRoot: string, user: string, chatId: string, fallback: string): string {
+  const file = chatFile(stateRoot, user, chatId);
+  if (!existsSync(file)) return fallback;
+  let fd: number;
+  try {
+    fd = openSync(file, 'r');
+  } catch {
+    return fallback;
+  }
+  try {
+    const buf = Buffer.alloc(4096);
+    const n = readSync(fd, buf, 0, 4096, 0);
+    const line = buf.subarray(0, n).toString('utf8').split('\n')[0] ?? '';
+    if (!line) return fallback;
+    const text = (JSON.parse(line) as WebChatEvent).payload as { text?: unknown };
+    return typeof text.text === 'string' && text.text ? text.text.slice(0, 120) : fallback;
+  } catch {
+    return fallback;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+export async function listChats(stateRoot: string, user: string): Promise<ChatPreview[]> {
   const index = await loadWebIndex(stateRoot);
   return index.chats
     .filter((c) => c.user === user)
-    .sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : -1));
+    .sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : -1))
+    .map((c) => ({ ...c, firstMessage: firstEventText(stateRoot, c.user, c.chatId, c.title) }));
 }
 
 /** 重命名会话：只改 title（trim 后存储），不 bump updatedAt（列表顺序不变）；找不到 → false。 */
