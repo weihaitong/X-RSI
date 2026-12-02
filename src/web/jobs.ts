@@ -5,10 +5,11 @@
 import { spawn } from 'node:child_process';
 import { openSync, readFileSync, closeSync, existsSync, rmSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
-import { resolveLlmRsiPath } from '../config.ts';
-import { experimentsDir } from '../ops.ts';
+import { loadProfile, resolveLlmRsiPath } from '../config.ts';
+import { experimentsDir, readPlan } from '../ops.ts';
 import { loadState, type Phase } from '../state.ts';
 import { loadWebIndex, saveWebIndex, webDirs } from './webstate.ts';
+import { guardEnvFor } from './podguard.ts';
 
 const repoRoot = resolve(dirname(import.meta.dirname), '..');
 
@@ -63,23 +64,32 @@ export async function startJob(
   stateRoot: string,
   opts: { runId: string; kind: JobKind; auto: boolean; spawnImpl?: typeof spawn },
 ): Promise<{ pid: number; logPath: string }> {
-  const lock = await acquireOpLock(stateRoot, 'job', opts.runId, process.pid);
-  if (!lock.ok) throw new Error(`another operation holds the global lock: ${lock.holder}`);
-
   const dirs = await webDirs(stateRoot);
   const logPath = join(dirs.jobs, `${opts.runId}.log`);
   const logFd = openSync(logPath, 'a');
 
+  const llmRsi = resolveLlmRsiPath();
+  const plan = readPlan(llmRsi, opts.runId);
+  const profile = loadProfile(plan.target);
+  const guardEnv = guardEnvFor(profile, plan); // 铁律自动化：job 内每次 wbterm 操作前核对 pod 身份
+
   const args = opts.kind === 'run' ? ['run', '--plan', opts.runId, ...(opts.auto ? ['--auto'] : [])] : ['resume', opts.runId];
   const spawnImpl = opts.spawnImpl ?? spawn;
   const child = spawnImpl(process.execPath, [join(repoRoot, 'src', 'cli.ts'), ...args], {
-    env: { ...process.env, LLM_RSI: resolveLlmRsiPath() },
+    env: { ...process.env, LLM_RSI: llmRsi, ...guardEnv },
     detached: true,
     stdio: ['ignore', logFd, logFd],
   });
   closeSync(logFd);
   if (child.pid === undefined) throw new Error('spawn failed: no pid');
   child.unref?.();
+
+  // 全局操作锁以 job 子进程 pid 持有：web 重启不再误清；job 死后锁可抢占。
+  const lock = await acquireOpLock(stateRoot, 'job', opts.runId, child.pid);
+  if (!lock.ok) {
+    child.kill?.('SIGKILL');
+    throw new Error(`another operation holds the global lock: ${lock.holder}`);
+  }
 
   const index = await loadWebIndex(stateRoot);
   index.jobs = index.jobs.filter((j) => !(j.runId === opts.runId && !j.endedAt));
