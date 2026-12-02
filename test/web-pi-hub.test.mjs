@@ -206,3 +206,10 @@ test('ERSI_CHAT_GUIDE anti-wandering rules: wbterm path known, no playwright scr
   assert.ok(ERSI_CHAT_GUIDE.includes('不要主动罗列'), 'no unsolicited capability dump');
   assert.ok(ERSI_CHAT_GUIDE.includes('简短自然'), 'casual replies stay short and natural');
 });
+
+test('ERSI_CHAT_GUIDE choices protocol: option-card JSON fence contract documented', () => {
+  assert.ok(ERSI_CHAT_GUIDE.includes('choices'), 'choices fence named');
+  assert.ok(ERSI_CHAT_GUIDE.includes('recommended'), 'recommended field documented');
+  assert.ok(ERSI_CHAT_GUIDE.includes('allowCustom'), 'custom answer field documented');
+  assert.ok(ERSI_CHAT_GUIDE.includes('选项卡'), 'frontend rendering behavior documented');
+});

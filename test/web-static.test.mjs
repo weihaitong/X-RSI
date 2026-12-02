@@ -293,3 +293,52 @@ test('sidebar: rice-paper background and collapsible history', () => {
   assert.ok(html.includes('id="history"') && html.includes('<details'), 'history section is collapsible');
   assert.ok(html.indexOf('id="history"') < html.indexOf('id="session-list"'), 'session list inside collapsible history');
 });
+
+test('markdown typography: heading hierarchy, lists, blockquote, inline/block code, table styling in .body', () => {
+  const css = readFileSync(join(staticDir, 'chat.css'), 'utf8');
+  assert.ok(/\.body h1\s*\{[^}]*font-size:\s*2[01]px/s.test(css), 'h1 sized');
+  assert.ok(/\.body h2\s*\{[^}]*border-bottom/s.test(css), 'h2 section divider');
+  assert.ok(/\.body h3\s*\{[^}]*font-size/s.test(css), 'h3 sized');
+  assert.ok(/\.body ul,\s*\.body ol\s*\{[^}]*padding-left:\s*2[0-9]px/s.test(css), 'lists indented');
+  assert.ok(/\.body ul\s*\{[^}]*list-style:\s*disc/s.test(css), 'bullet markers restored');
+  assert.ok(/\.body ol\s*\{[^}]*list-style:\s*decimal/s.test(css), 'numbered markers restored');
+  assert.ok(/\.body blockquote\s*\{[^}]*border-left:\s*3px/s.test(css), 'blockquote left bar');
+  assert.ok(/\.body code\s*\{[^}]*background:/s.test(css), 'inline code background');
+  assert.ok(/\.body pre\s*\{[^}]*border:\s*1px/s.test(css), 'code block bordered');
+  assert.ok(/\.body pre code\s*\{[^}]*background:\s*none/s.test(css), 'pre code not double-boxed');
+  assert.ok(/\.body th\s*\{[^}]*background:/s.test(css), 'table header background');
+});
+
+test('flat final answer: assistant message has no card layering (no bg/border/shadow, full width)', () => {
+  const css = readFileSync(join(staticDir, 'chat.css'), 'utf8');
+  assert.ok(/\.msg\.assistant\s*\{[^}]*background:\s*none/s.test(css), 'no bubble background');
+  assert.ok(/\.msg\.assistant\s*\{[^}]*border:\s*none/s.test(css), 'no bubble border');
+  assert.ok(/\.msg\.assistant\s*\{[^}]*box-shadow:\s*none/s.test(css), 'no bubble shadow');
+  assert.ok(/\.msg\.assistant\s*\{[^}]*max-width:\s*100%/s.test(css), 'full width, not capped at 76%');
+});
+
+test('user message meta: timestamp + 你 label above user bubble, from event time', () => {
+  const js = readFileSync(join(staticDir, 'chat.js'), 'utf8');
+  assert.ok(js.includes('msg-meta'), 'meta element class');
+  assert.ok(js.includes('（你）'), 'identity label');
+  assert.ok(js.includes('nowHHMM(at)'), 'time derived from event time (history-aware)');
+});
+
+test('choice cards: choices fenced JSON renders clickable options, falls back to code block on bad JSON', () => {
+  const js = readFileSync(join(staticDir, 'chat.js'), 'utf8');
+  assert.ok(js.includes('language-choices'), 'choices fence language detected');
+  assert.ok(js.includes('renderChoices('), 'choices renderer hooked into bubble render');
+  assert.ok(js.includes('captureChoicesState('), 'streaming re-render preserves selection/custom text');
+  assert.ok(js.includes('choice-card'), 'card element built');
+  assert.ok(js.includes('推荐'), 'recommended badge');
+  assert.ok(js.includes('提交') && js.includes('跳过'), 'submit + skip actions');
+  assert.ok(js.includes('输入自定义回答'), 'custom answer input placeholder');
+  const css = readFileSync(join(staticDir, 'chat.css'), 'utf8');
+  assert.ok(css.includes('.choice-card'), 'card styled');
+  assert.ok(css.includes('.choice-option.selected'), 'selected option state styled');
+});
+
+test('history: empty done event renders no empty bubble', () => {
+  const js = readFileSync(join(staticDir, 'chat.js'), 'utf8');
+  assert.ok(js.includes('不渲染空气泡'), 'empty done guard present');
+});

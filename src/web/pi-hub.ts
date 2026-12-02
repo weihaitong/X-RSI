@@ -44,6 +44,7 @@ export const ERSI_CHAT_GUIDE = `## DreamGrad 附加指引
 - 行动纪律：动手前先想清楚（必要时先 status 确认）；同一命令失败先分析原因，**不要连续盲目重试**。
 - wbterm 常用子命令：exec（远端执行）、files list / files download（远端文件）、auth sync / auth status（凭证）、login <service> --name <n>、use <n>、open <url>、doctor（自检）。**不要对未知子命令 --help 盲试**。
 - 答复规范：**最终答复必须用 markdown 结构化**——分节标题（##）、有序/无序列表、数据用表格、命令与路径用代码块；**禁止大段裸文本**。
+- 需要用户在若干选项中做选择/确认时（如「是否已完成登录」），在最终答复末尾用 \`\`\`choices 围栏输出 JSON：{"question":"问题","options":[{"id":"1","label":"选项","recommended":true}],"multiSelect":false,"allowCustom":true}——前端会渲染为可点击选项卡，用户提交后其选择会作为用户消息回传，再按选择继续。
 - 回复简洁，用中文。`;
 
 export function defaultPiHubBindings(): PiHubBindings {

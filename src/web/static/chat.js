@@ -364,29 +364,37 @@ function addToolItem(payload, target = timeline) {
   scrollBottom();
 }
 
-function addBubble(kind, payload, target = timeline) {
+function addBubble(kind, payload, target = timeline, at) {
   if (kind === 'tool') {
     addToolItem(payload, target);
     return null;
   }
+  // done 事件（空 delta）不渲染空气泡：历史页会重放它，只用于标记回合结束
+  if (kind === 'assistant' && payload.done && !payload.delta) return null;
   const div = el('div', `msg ${kind}`);
   if (kind === 'assistant' && payload.delta && !payload.done) {
     const last = target.lastElementChild;
     if (last && last.classList.contains('assistant') && last.dataset.open === '1') {
-      // 流式安全：按原始 markdown 累积后整段重渲染——分片单独解析会切断表格/代码块
+      // 流式安全：按原始 markdown 累积后整段重渲染——分片单独解析会切断表格/代码块；
+      // 重渲染会重建选项卡 → 先捕获选择状态再恢复（自定义输入不清空）
       const bodyEl = last.querySelector('.body');
       const raw = (last._raw ?? '') + payload.delta;
       last._raw = raw;
+      const prev = captureChoicesState(bodyEl);
       bodyEl.innerHTML = md(raw);
+      renderChoices(bodyEl, prev);
       scrollBottom();
       return;
     }
   }
   const body = el('div', 'body');
-  if (kind === 'user') body.textContent = payload.text;
-  else if (kind === 'assistant') {
+  if (kind === 'user') {
+    div.appendChild(el('div', 'msg-meta', `${nowHHMM(at)}（你）`));
+    body.textContent = payload.text;
+  } else if (kind === 'assistant') {
     div._raw = payload.delta ?? '';
     body.innerHTML = md(div._raw);
+    renderChoices(body);
     div.dataset.open = payload.done ? '0' : '1';
   } else if (kind === 'system') {
     if (payload.error) {
@@ -418,7 +426,120 @@ function addBubble(kind, payload, target = timeline) {
   return div;
 }
 
-function addCard(cls, title, bodyNode) {
+// ---------------------------------------------------------------- 选项卡（choices 围栏）
+// 模型在最终答复末尾用 ```choices 围栏输出 JSON 提问 → 渲染为可点击选项卡：
+// 推荐项带「推荐」徽标、可选自定义回答、提交/跳过；提交内容以用户消息身份走正常发送流。
+// 解析失败/结构不对 → 保持普通代码块展示（优雅回退）。所有文本经 textContent 上屏，无 XSS 面。
+
+/** 流式重渲染前捕获当前卡片状态（选择/自定义文本/已提交/已跳过），渲染后恢复。 */
+function captureChoicesState(bodyEl) {
+  if (bodyEl.dataset.choicesSkipped === '1') return { skipped: true };
+  const card = bodyEl.querySelector('.choice-card');
+  if (!card) return null;
+  return {
+    selected: [...card.querySelectorAll('.choice-option.selected')].map((o) => o.dataset.opt),
+    custom: card.querySelector('.choice-custom input')?.value ?? '',
+    submitted: card.dataset.submitted === '1',
+    skipped: false,
+  };
+}
+
+/** 将 body 中的 ```choices JSON 代码块替换为可交互选项卡；prev 为流式恢复状态。 */
+function renderChoices(bodyEl, prev = null) {
+  if (prev?.skipped) {
+    bodyEl.querySelectorAll('pre code.language-choices').forEach((c) => c.closest('pre')?.remove());
+    return;
+  }
+  for (const codeEl of [...bodyEl.querySelectorAll('pre code.language-choices')]) {
+    const pre = codeEl.closest('pre');
+    if (!pre) continue;
+    let spec;
+    try {
+      spec = JSON.parse(codeEl.textContent ?? '');
+    } catch {
+      continue; // 非法 JSON → 保持代码块
+    }
+    if (!spec || typeof spec !== 'object' || !Array.isArray(spec.options)) continue;
+    pre.replaceWith(buildChoiceCard(spec, prev));
+  }
+}
+
+function buildChoiceCard(spec, prev) {
+  const card = el('div', 'choice-card');
+  if (prev?.submitted) card.dataset.submitted = '1';
+  card.appendChild(el('div', 'choice-question', spec.question ?? ''));
+  const multi = spec.multiSelect === true;
+  const allowCustom = spec.allowCustom === true;
+  let selected = new Set(Array.isArray(prev?.selected) ? prev.selected : []);
+  const custom = el('input');
+  custom.placeholder = '输入自定义回答…';
+  if (prev?.custom) custom.value = prev.custom;
+
+  const optsWrap = el('div', 'choice-opts');
+  const sync = () => {
+    for (const row of optsWrap.querySelectorAll('.choice-option')) {
+      row.classList.toggle('selected', selected.has(row.dataset.opt));
+    }
+  };
+  for (const o of spec.options) {
+    if (!o || typeof o.label !== 'string') continue;
+    const id = String(o.id ?? o.label);
+    const row = el('div', 'choice-option');
+    row.dataset.opt = id;
+    row.appendChild(el('span', 'choice-dot'));
+    row.appendChild(el('span', 'choice-label', o.label));
+    if (o.recommended) row.appendChild(el('span', 'choice-badge', '推荐'));
+    row.addEventListener('click', () => {
+      if (card.dataset.submitted === '1') return;
+      custom.value = '';
+      if (multi) {
+        if (selected.has(id)) selected.delete(id);
+        else selected.add(id);
+      } else {
+        selected = new Set([id]);
+      }
+      sync();
+    });
+    optsWrap.appendChild(row);
+  }
+  sync();
+  const customRow = el('div', 'choice-custom');
+  customRow.appendChild(custom);
+  custom.addEventListener('input', () => {
+    if (custom.value.trim() !== '') {
+      selected.clear();
+      sync();
+    }
+  });
+
+  const actions = el('div', 'choice-actions');
+  const submit = el('button', '', '提交');
+  const skip = el('button', 'secondary', '跳过');
+  submit.addEventListener('click', () => {
+    if (card.dataset.submitted === '1' || state.streaming) return;
+    const answer = custom.value.trim()
+      || [...selected].map((id) => spec.options.find((o) => String(o.id ?? o.label) === id)?.label ?? id).join('、');
+    if (!answer) return;
+    card.dataset.submitted = '1';
+    // 选择以用户消息身份进入会话（走正常发送流：上屏 + 落盘 + 触发 Pi）
+    $('#input').value = answer;
+    void send();
+  });
+  skip.addEventListener('click', () => {
+    bodyElOf(card).dataset.choicesSkipped = '1';
+    card.remove();
+  });
+
+  card.appendChild(optsWrap);
+  if (allowCustom) card.appendChild(customRow);
+  card.appendChild(actions);
+  return card;
+}
+
+/** 卡片所在消息体（跳过状态挂在 body 上，流式重渲染可恢复）。 */
+function bodyElOf(node) {
+  return node.closest('.body') ?? timeline;
+}
   const card = el('div', `card ${cls}`);
   card.appendChild(el('div', 'card-head', title));
   card.appendChild(bodyNode);
@@ -639,7 +760,7 @@ async function openChat(chatId, createdAt) {
 
 function renderHistory(page) {
   resetToolGroup();
-  for (const ev of page.messages) addBubble(ev.kind, ev.payload);
+  for (const ev of page.messages) addBubble(ev.kind, ev.payload, timeline, ev.at);
   state.cursor = page.nextCursor;
 }
 
@@ -650,7 +771,7 @@ $('#load-earlier').addEventListener('click', async () => {
   const scrollTopBefore = scroller.scrollTop;
   const heightBefore = scroller.scrollHeight;
   const wrap = el('div', 'history-page');
-  for (const ev of json.messages) addBubble(ev.kind, ev.payload, wrap);
+  for (const ev of json.messages) addBubble(ev.kind, ev.payload, wrap, ev.at);
   while (wrap.firstChild) timeline.insertBefore(wrap.firstChild, timeline.firstChild);
   scroller.scrollTop = scrollTopBefore + (scroller.scrollHeight - heightBefore);
   state.cursor = json.nextCursor;
