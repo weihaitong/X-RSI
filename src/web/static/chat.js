@@ -1,5 +1,6 @@
 // E-RSI Web 操作台前端：chat 时间线 + 工具卡 + 批准流（内容绑定）+ job 进度卡。
 // 无框架无构建：原生 ES module；markdown 用 vendored marked + DOMPurify（XSS 消毒）。
+import { formatDuration, formatTokens } from './fmt.js';
 /* global marked, DOMPurify */
 
 const $ = (sel) => document.querySelector(sel);
@@ -44,6 +45,7 @@ const state = {
   draft: null, // {runId, payloadHash}
   plan: null, // {runId, payloadHash, mode}
   streaming: false,
+  streamingChatId: null, // 流式中的会话（换会话浏览时 ≠ chatId）
   busy: false,
 };
 
@@ -52,17 +54,15 @@ function updateSendState() {
   $('#send').disabled = state.streaming || $('#input').value.trim() === '';
 }
 
-/** 运行中状态：锁输入框、展示区顶部显示「正在思考…」、工具组「进行中」标记随 streaming 联动。 */
+/** 运行中状态：锁输入框、行内「正在思考…」、工具组「进行中」标记随 streaming 联动。 */
 function setStreaming(on) {
   state.streaming = on;
+  if (!on) state.streamingChatId = null;
   $('#input').disabled = on;
   updateSendState();
-  $('#thinking-indicator').classList.toggle('hidden', !on);
+  if (!on) removeThinkingInline();
   updateEmptyState();
-  if (!on && toolGroup) {
-    const s = toolGroup.details.querySelector('summary');
-    s.textContent = s.textContent.replace(' · 进行中', '');
-  }
+  if (!on) finishTurn();
 }
 
 // ---------------------------------------------------------------- 登录
@@ -96,15 +96,7 @@ $('#login-form').addEventListener('submit', async (e) => {
 async function loadSessions() {
   const { status, json } = await api('/api/chat/sessions');
   if (status !== 200) return;
-  const list = $('#session-list');
-  list.textContent = '';
-  const shown = json.slice(0, 10);
-  for (const c of shown) {
-    const li = el('li', 'session', c.title);
-    li.dataset.chatId = c.chatId;
-    li.addEventListener('click', () => openChat(c.chatId));
-    list.appendChild(li);
-  }
+  renderSessionList(json.slice(0, 10));
   if (json.length > 10) {
     const more = $('#show-more');
     more.classList.remove('hidden');
@@ -116,24 +108,157 @@ async function loadSessions() {
 
 $('#show-more').addEventListener('click', async () => {
   const { json } = await api('/api/chat/sessions');
-  const list = $('#session-list');
-  list.textContent = '';
-  for (const c of json) {
-    const li = el('li', 'session', c.title);
-    li.dataset.chatId = c.chatId;
-    li.addEventListener('click', () => openChat(c.chatId));
-    list.appendChild(li);
-  }
+  renderSessionList(json);
   $('#show-more').classList.add('hidden');
 });
 
-$('#new-chat').addEventListener('click', () => {
+/** 渲染会话列表（loadSessions 前 10 与展开更多共用）；每行 = 标题 + ⋯ 菜单按钮（不抢行点击）。 */
+function renderSessionList(list) {
+  const ul = $('#session-list');
+  ul.textContent = '';
+  for (const c of list) {
+    const li = el('li', 'session');
+    li.dataset.chatId = c.chatId;
+    li.dataset.createdAt = c.createdAt;
+    li.appendChild(el('span', 'session-title', c.title));
+    const more = el('button', 'session-more', '⋯');
+    more.type = 'button';
+    more.title = '更多操作';
+    more.addEventListener('click', (e) => {
+      e.stopPropagation();
+      // 同一行的菜单再点一次 → 收起
+      if (sessionMenu.chat && sessionMenu.chat.chatId === c.chatId && !$('#session-menu').classList.contains('hidden')) {
+        closeSessionMenu();
+        return;
+      }
+      openSessionMenu(c, more);
+    });
+    li.appendChild(more);
+    li.addEventListener('click', () => openChat(c.chatId, c.createdAt));
+    ul.appendChild(li);
+  }
+}
+
+// ---------------------------------------------------------------- 会话行菜单
+// 共享 popover：⋯ 按钮定位（getBoundingClientRect + 视口夹紧）；
+// 外点/Escape/滚动关闭；编辑标题 prompt 改名；删除在菜单内二次确认；
+// 当前流式中的会话删除项禁用；删的是当前打开的会话 → 重置为新对话。
+
+let sessionMenu = { chat: null, confirming: false };
+
+function openSessionMenu(c, anchor) {
+  sessionMenu = { chat: c, confirming: false };
+  const menu = $('#session-menu');
+  renderSessionMenu();
+  menu.classList.remove('hidden');
+  const rect = anchor.getBoundingClientRect();
+  menu.style.left = `${Math.max(8, Math.min(rect.right - 176, window.innerWidth - 184))}px`;
+  menu.style.top = `${Math.min(rect.bottom + 5, window.innerHeight - 128)}px`;
+}
+
+function closeSessionMenu() {
+  sessionMenu = { chat: null, confirming: false };
+  $('#session-menu').classList.add('hidden');
+}
+
+function renderSessionMenu() {
+  const menu = $('#session-menu');
+  menu.textContent = '';
+  const c = sessionMenu.chat;
+  if (!c) return;
+  if (sessionMenu.confirming) {
+    menu.appendChild(el('div', 'session-menu-confirm-text', '确定删除这个会话？'));
+    const actions = el('div', 'session-menu-confirm-actions');
+    const del = el('button', 'is-danger', '删除');
+    del.addEventListener('click', () => void confirmDeleteChat(c));
+    const cancel = el('button', '', '取消');
+    cancel.addEventListener('click', closeSessionMenu);
+    actions.appendChild(del);
+    actions.appendChild(cancel);
+    menu.appendChild(actions);
+    return;
+  }
+  const rename = el('button', '', '编辑标题');
+  rename.addEventListener('click', async () => {
+    const title = window.prompt('会话名称', c.title || '');
+    closeSessionMenu();
+    if (title !== null && title.trim() && title.trim() !== c.title) {
+      if (title.trim().length > 40) {
+        addBubble('system', { error: '标题不能超过 40 字' });
+        return;
+      }
+      const { status } = await api(`/api/chat/sessions/${c.chatId}/rename`, { method: 'POST', body: { title: title.trim() } });
+      if (status !== 200) {
+        addBubble('system', { error: `重命名失败 ${status}` });
+        return;
+      }
+      await loadSessions();
+    }
+  });
+  const del = el('button', 'is-danger', '删除会话');
+  // 流式中的会话不可删：JSONL 删掉后事件续写会产生孤儿文件；
+  // 跟的是流式中的会话（streamingChatId），换会话浏览时防线不失效
+  del.disabled = state.streaming && state.streamingChatId === c.chatId;
+  del.title = del.disabled ? '对话进行中，无法删除' : '';
+  del.addEventListener('click', () => {
+    sessionMenu.confirming = true;
+    renderSessionMenu();
+  });
+  menu.appendChild(rename);
+  menu.appendChild(del);
+}
+
+async function confirmDeleteChat(c) {
+  closeSessionMenu(); // 先关菜单：401 时 showLogin 接管，菜单不悬空
+  let status = 0;
+  try {
+    ({ status } = await api(`/api/chat/sessions/${c.chatId}`, { method: 'DELETE', body: {} }));
+  } catch {
+    return; // 401：api() 已切登录页
+  }
+  if (status !== 200) {
+    addBubble('system', { error: `删除失败 ${status}` });
+    await loadSessions();
+    return;
+  }
+  if (state.chatId === c.chatId) resetToNewChat();
+  await loadSessions();
+}
+
+document.addEventListener('mousedown', (e) => {
+  // 跳过 ⋯ 按钮自身：其 click 处理器负责开合切换（mousedown 先于 click 会先关再开）
+  if (e.target.closest('.session-more')) return;
+  if (sessionMenu.chat && !$('#session-menu').contains(e.target)) closeSessionMenu();
+});
+window.addEventListener('scroll', () => {
+  if (sessionMenu.chat) closeSessionMenu();
+}, true);
+window.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') closeSessionMenu();
+});
+
+function resetToNewChat() {
   state.chatId = null;
   state.cursor = null;
   $('#timeline').textContent = '';
   $('#load-earlier').classList.add('hidden');
+  printTimeLine(nowHHMM());
+}
+
+function nowHHMM(iso) {
+  const d = iso ? new Date(iso) : new Date();
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+}
+
+/** 展示区时间行（新会话开头 / 打开会话开头）。 */
+function printTimeLine(text, prepend = false) {
+  const line = el('div', 'time-line', text);
+  if (prepend) timeline.insertBefore(line, timeline.firstChild);
+  else timeline.appendChild(line);
   updateEmptyState();
-});
+}
+
+$('#new-chat').addEventListener('click', resetToNewChat);
 
 // ---------------------------------------------------------------- 时间线渲染
 
@@ -145,125 +270,282 @@ function updateEmptyState() {
   $('#empty-state').classList.toggle('hidden', hasContent);
 }
 
-// 工具过程折叠：turn 内连续工具事件收进一个 <details> 组（默认收起），
-// 每步以「动作标签（正在做什么）+ 细节摘录 + 时长 + 完成/失败」呈现，参考运行命令/思考/完成形态
+// 工具过程（参照工作台形态）：turn 内思考与命令步骤收进「执行了命令」折叠组，
+// 运行中自动展开（当前命令持续可见）；turn 完成后收拢为一行「已完成，用时 X」，
+// 点击 > 箭头再展开看过程。每步摘要 = 图标 + 动作标签 + 人话描述；思考为独立 💭 条目
 let toolGroup = null;
-const toolInFlight = new Map(); // toolCallId → { item, startedAt }
+const toolInFlight = new Map(); // toolCallId → step
+let currentInFlight = null; // 最近一个未完成的 step
+let pendingThinking = ''; // 首个工具开始前的思考缓冲
+let anyToolStarted = false; // 本轮是否已有工具开始（结束后的文本视为最终答复）
+let turnStartedAt = 0;
+let turnDone = false;
 
-// 工具名 → 动作标签：体现正在做什么，而非调用什么工具
-const TOOL_LABELS = {
-  bash: '运行命令',
-  read: '阅读文件',
-  edit: '编辑文件',
-  write: '写入文件',
-  grep: '查找内容',
-  find: '查找文件',
-  ls: '浏览目录',
-  ersi_wbterm: '远端命令',
-  ersi_workspace_browser: '工作区浏览器',
-  ersi_wbterm_auth: '凭证同步',
-  ersi_plan: '生成优化计划',
-  ersi_show_draft: '查看草稿',
-  ersi_draft_remove: '修改草稿',
-  ersi_draft_add: '修改草稿',
-  ersi_status: '查询状态',
-  ersi_report: '生成报告',
+// 工具名 → 动作标签；图标只保留两个：运行命令 ⌨（bash）、思考 💭（思考条目）
+const TOOL_META = {
+  bash: { label: '运行命令', icon: '⌨' },
+  read: { label: '阅读文件' },
+  edit: { label: '编辑文件' },
+  write: { label: '写入文件' },
+  grep: { label: '查找内容' },
+  find: { label: '查找文件' },
+  ls: { label: '浏览目录' },
+  ersi_wbterm: { label: '远端命令' },
+  ersi_workspace_browser: { label: '工作区浏览器' },
+  ersi_wbterm_auth: { label: '凭证同步' },
+  ersi_plan: { label: '生成优化计划' },
+  ersi_show_draft: { label: '查看草稿' },
+  ersi_draft_remove: { label: '修改草稿' },
+  ersi_draft_add: { label: '修改草稿' },
+  ersi_status: { label: '查询状态' },
+  ersi_report: { label: '生成报告' },
 };
 
-function labelFor(name) {
-  return TOOL_LABELS[name ?? ''] ?? name ?? '工具';
+function metaFor(name) {
+  return TOOL_META[name ?? ''] ?? { label: name ?? '工具' };
 }
 
-function stepDetail(payload) {
+/** 命令 → 人话描述（模板分析；未识别则截断原命令）。 */
+function describeCommand(cmd) {
+  const c = (cmd ?? '').trim();
+  if (!c) return '';
+  const bin = (c.split(/\s+/)[0] ?? '').split('/').pop() ?? '';
+  const rest = c.slice(c.split(/\s+/)[0]?.length ?? 0).trim();
+  switch (bin) {
+    case 'ls': return `列出 ${rest ? rest.split(' ')[0] : '目录'} 内容`;
+    case 'grep': return `查找 ${rest.slice(0, 60)}`;
+    case 'cat': return `阅读 ${rest.split(' ')[0] ?? ''}`;
+    case 'node': return `运行 ${rest.split(' ')[0] ?? ''}`;
+    case 'which': return `检查 ${rest}`;
+    case 'curl': return `请求 ${rest.slice(0, 60)}`;
+    case 'mkdir': return `创建目录 ${rest}`;
+    case 'rm': return `删除 ${rest.slice(0, 60)}`;
+    default: return c.slice(0, 80);
+  }
+}
+
+/** 每步的人话描述：命令模板分析 / 专属工具参数。 */
+function stepDescription(payload, name) {
   const args = payload.args ?? payload.input ?? {};
-  const detail =
-    args.command ?? args.path ?? args.pattern ?? args.url ?? args.target ?? args.id ?? args.action ?? '';
-  return typeof detail === 'string' ? detail.slice(0, 80) : '';
+  if (name === 'bash') return describeCommand(args.command);
+  if (name === 'ersi_wbterm') return describeCommand(args.command);
+  if (name === 'ersi_wbterm_auth') return args.action === 'login' ? `login ${args.service ?? ''}` : (args.action ?? '');
+  if (name === 'ersi_workspace_browser') return args.url ?? args.action ?? '';
+  if (name === 'ersi_plan') return args.target ?? '';
+  if (name === 'ersi_status' || name === 'ersi_report' || name === 'ersi_show_draft') return args.runId ?? '';
+  if (name === 'ersi_draft_remove' || name === 'ersi_draft_add') return (args.ids ?? [args.id]).join(', ');
+  return args.command ?? args.path ?? args.pattern ?? args.url ?? args.target ?? args.id ?? args.action ?? '';
 }
 
-function renderToolItem(item, label, detail, statusText, statusCls) {
-  item.textContent = '';
-  const tag = el('span', 'tag', label);
-  item.appendChild(tag);
-  if (detail) {
-    const d = el('span', 'tool-result', detail);
-    item.appendChild(d);
-  }
-  const st = el('span', `tool-status ${statusCls ?? ''}`, statusText);
-  item.appendChild(st);
+function stepSection(body, title, text) {
+  const sec = el('div', 'step-section');
+  sec.appendChild(el('div', 'step-section-title', title));
+  const pre = el('pre', 'step-section-content');
+  pre.textContent = text;
+  sec.appendChild(pre);
+  body.appendChild(sec);
+  return pre;
 }
 
-function resetToolGroup() {
-  toolGroup = null;
+function createStep(name, payload) {
+  const meta = metaFor(name);
+  const details = el('details', 'tool-step');
+  const summary = el('summary');
+  const head = el('span', 'step-head');
+  if (meta.icon) head.appendChild(el('span', 'step-icon', meta.icon));
+  head.appendChild(el('span', 'step-label', meta.label));
+  const desc = stepDescription(payload, name);
+  if (desc) head.appendChild(el('span', 'step-desc', desc));
+  const status = el('span', 'tool-status running', '进行中…');
+  head.appendChild(status);
+  summary.appendChild(head);
+  details.appendChild(summary);
+  const body = el('div', 'step-body');
+  details.appendChild(body);
+  return { details, body, status, startedAt: Date.now() };
 }
 
-function addToolItem(payload, target = timeline) {
-  if (!toolGroup || toolGroup.target !== target) {
-    const details = el('details', 'tool-group');
+/** 思考独立条目：💭 + 预览（默认折叠，展开全文）；在途时插到当前步骤之前。 */
+function addThinkingEntry(delta, target = timeline) {
+  const group = ensureToolGroup(target);
+  let entry = group.lastThink;
+  if (!entry || entry.closed) {
+    const details = el('details', 'tool-think');
     const summary = el('summary');
+    const head = el('span', 'think-head');
+    head.appendChild(el('span', 'step-icon', '💭'));
+    head.appendChild(el('span', 'think-preview'));
+    summary.appendChild(head);
     details.appendChild(summary);
-    const list = el('div', 'tool-list');
-    details.appendChild(list);
-    target.appendChild(details);
-    toolGroup = { target, details, list, count: 0, lastLabel: '' };
+    const pre = el('div', 'think-content');
+    details.appendChild(pre);
+    entry = { details, pre, text: '', closed: false };
+    group.lastThink = entry;
+    if (currentInFlight) group.list.insertBefore(details, currentInFlight.details);
+    else group.list.appendChild(details);
   }
-  const name = payload.name ?? '';
-  const label = labelFor(name);
-  if (payload.phase === 'start') {
-    const item = el('div', 'tool-item');
-    renderToolItem(item, label, stepDetail(payload), '进行中…', 'running');
-    toolGroup.list.appendChild(item);
-    toolInFlight.set(payload.toolCallId ?? `t-${toolGroup.count}`, { item, startedAt: Date.now() });
-  } else {
-    const inflight = payload.toolCallId ? toolInFlight.get(payload.toolCallId) : undefined;
-    const dur = payload.durationMs != null
-      ? Math.max(1, Math.round(payload.durationMs / 1000))
-      : (inflight ? Math.max(1, Math.round((Date.now() - inflight.startedAt) / 1000)) : null);
-    const failed = payload.isError === true || /failed|aborted|mismatch|rejected|exit [1-9]/i.test(payload.text ?? '');
-    const statusText = `${failed ? '失败' : '完成'}${dur ? ` · ${dur}s` : ''}`;
-    const item = inflight ? inflight.item : el('div', 'tool-item');
-    if (inflight) {
-      // 就地更新状态（保留 start 时的动作标签与细节摘录）
-      const old = item.querySelector('.tool-status');
-      if (old) item.removeChild(old);
-      item.appendChild(el('span', `tool-status ${failed ? 'fail' : 'ok'}`, statusText));
-    } else {
-      renderToolItem(item, label, stepDetail(payload) || '', statusText, failed ? 'fail' : 'ok');
-      toolGroup.list.appendChild(item);
-    }
-    if (payload.toolCallId) toolInFlight.delete(payload.toolCallId);
-  }
-  toolGroup.count += 1;
-  toolGroup.lastLabel = label;
-  const running = state.streaming ? ' · 进行中' : '';
-  toolGroup.details.querySelector('summary').textContent = `🛠 过程（${toolGroup.count} 步）· 最近：${toolGroup.lastLabel}${running}`;
+  entry.text += delta;
+  entry.pre.textContent = entry.text;
+  entry.details.querySelector('.think-preview').textContent = entry.text.slice(0, 60);
   updateEmptyState();
   scrollBottom();
 }
 
-function addBubble(kind, payload, target = timeline) {
+function ensureToolGroup(target = timeline) {
+  if (!toolGroup || toolGroup.target !== target) {
+    const details = el('details', 'tool-group');
+    const summary = el('summary');
+    const head = el('span', 'tool-group-head');
+    const label = el('span', 'tool-group-label', '执行了命令');
+    head.appendChild(label);
+    const expand = el('span', 'link expand-all', '展开全部');
+    expand.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const open = expand.textContent === '展开全部';
+      details.querySelectorAll('.tool-step, .tool-think').forEach((d) => {
+        d.open = open;
+      });
+      expand.textContent = open ? '收起全部' : '展开全部';
+    });
+    head.appendChild(expand);
+    summary.appendChild(head);
+    const list = el('div', 'tool-list');
+    details.appendChild(list);
+    target.appendChild(details);
+    toolGroup = { target, details, list, lastThink: null, label };
+  }
+  return toolGroup;
+}
+
+function resetToolGroup(atMs) {
+  toolGroup = null;
+  toolInFlight.clear();
+  currentInFlight = null;
+  pendingThinking = '';
+  anyToolStarted = false;
+  turnStartedAt = Number.isFinite(atMs) ? atMs : Date.now();
+  turnDone = false;
+}
+
+/** turn 结束收尾：完成后收拢过程为一行「已完成，用时 X」（点击 > 展开）；
+    有 token 用量时在末尾追加用量行；无工具轮次保留普通收尾行。 */
+function finishTurn(payload = {}, target = timeline, at) {
+  if (turnDone) return;
+  turnDone = true;
+  const endMs = at ? Date.parse(at) : Date.now();
+  const secs = Math.max(1, Math.round(((Number.isFinite(endMs) ? endMs : Date.now()) - turnStartedAt) / 1000));
+  const label = `已完成，用时 ${formatDuration(secs)}`;
+  if (anyToolStarted && toolGroup && toolGroup.target === target) {
+    toolGroup.details.open = false; // 收拢隐藏思考与行动过程
+    toolGroup.label.textContent = label;
+  } else {
+    target.appendChild(el('div', 'turn-footer', label));
+  }
+  if (payload.tokens) target.appendChild(usageLine(payload.tokens, at));
+  updateEmptyState();
+  scrollBottom();
+}
+
+/** 用量行：本轮 token 总量 + 完成时间（最终结论最下方）。 */
+function usageLine(tokens, at) {
+  return el('div', 'usage-line', `用量 ${formatTokens(tokens)} tok · ${nowHHMM(at)}`);
+}
+
+function addToolItem(payload, target = timeline) {
+  const group = ensureToolGroup(target);
+  const name = payload.name ?? '';
+  if (payload.phase === 'start') {
+    // 首个工具前的思考缓冲 → 独立条目（插到该步骤之前）
+    if (pendingThinking) {
+      addThinkingEntry(pendingThinking, target);
+      pendingThinking = '';
+    }
+    const argsText = JSON.stringify(payload.args ?? {}, null, 2);
+    const step = createStep(name, payload);
+    stepSection(step.body, '入参', argsText.length > 4096 ? `${argsText.slice(0, 4096)}\n…(截断)` : argsText);
+    if (!anyToolStarted) group.details.open = true; // 运行中自动展开：当前命令持续可见
+    group.list.appendChild(step.details);
+    group.lastThink = null; // 思考与下一步骤交替
+    const id = payload.toolCallId ?? `t-${Date.now()}`;
+    toolInFlight.set(id, step);
+    currentInFlight = step;
+    anyToolStarted = true;
+  } else {
+    const inflightStep = payload.toolCallId ? toolInFlight.get(payload.toolCallId) : undefined;
+    const step = inflightStep ?? createStep(name, payload);
+    const text = payload.text ?? '';
+    const capped = text.length > 8000 ? `${text.slice(0, 8000)}\n…(截断)` : text;
+    if (capped) stepSection(step.body, '结果', capped);
+    const dur = payload.durationMs != null
+      ? Math.max(1, Math.round(payload.durationMs / 1000))
+      : (inflightStep ? Math.max(1, Math.round((Date.now() - inflightStep.startedAt) / 1000)) : null);
+    const failed = payload.isError === true || /failed|aborted|mismatch|rejected|exit [1-9]/i.test(text);
+    step.status.textContent = `${failed ? '失败' : '完成'}${dur ? ` · ${dur}s` : ''}`;
+    step.status.className = `tool-status ${failed ? 'fail' : 'ok'}`;
+    if (payload.toolCallId) {
+      toolInFlight.delete(payload.toolCallId);
+      if (currentInFlight === step) currentInFlight = null;
+    }
+    if (!step.details.parentElement) group.list.appendChild(step.details);
+  }
+  updateEmptyState();
+  scrollBottom();
+}
+
+function addBubble(kind, payload, target = timeline, at) {
   if (kind === 'tool') {
     addToolItem(payload, target);
+    return null;
+  }
+  // done 事件：不渲染气泡，只做回合收尾（收拢过程 + 用量行）；历史页会重放它
+  if (kind === 'assistant' && payload.done) {
+    finishTurn(payload, target, at);
     return null;
   }
   const div = el('div', `msg ${kind}`);
   if (kind === 'assistant' && payload.delta && !payload.done) {
     const last = target.lastElementChild;
     if (last && last.classList.contains('assistant') && last.dataset.open === '1') {
-      last.querySelector('.body').innerHTML += md(payload.delta);
+      // 流式安全：按原始 markdown 累积后整段重渲染——分片单独解析会切断表格/代码块；
+      // 重渲染会重建选项卡 → 先捕获选择状态再恢复（自定义输入不清空）
+      const bodyEl = last.querySelector('.body');
+      const raw = (last._raw ?? '') + payload.delta;
+      last._raw = raw;
+      const prev = captureChoicesState(bodyEl);
+      bodyEl.innerHTML = md(raw);
+      renderChoices(bodyEl, prev);
       scrollBottom();
       return;
     }
   }
   const body = el('div', 'body');
-  if (kind === 'user') body.textContent = payload.text;
-  else if (kind === 'assistant') {
-    body.innerHTML = md(payload.delta ?? '');
+  if (kind === 'user') {
+    resetToolGroup(at ? Date.parse(at) : undefined); // 每轮独立过程组（历史页同样生效）
+    div.appendChild(el('div', 'msg-meta', `${nowHHMM(at)}（你）`));
+    body.textContent = payload.text;
+  } else if (kind === 'assistant') {
+    div._raw = payload.delta ?? '';
+    body.innerHTML = md(div._raw);
+    renderChoices(body);
     div.dataset.open = payload.done ? '0' : '1';
   } else if (kind === 'system') {
     if (payload.error) {
       body.innerHTML = md(`**⚠ ${payload.error}**`);
       div.classList.add('alert');
+      // 模型空轮/服务异常：附「重试」按钮，原样重发上一条消息
+      if (payload.retryable && target === timeline) {
+        const actions = el('div', 'card-actions');
+        const btn = el('button', 'secondary', '重试');
+        btn.addEventListener('click', () => {
+          if (state.lastUserText) {
+            $('#input').value = state.lastUserText;
+            void send();
+          }
+        });
+        actions.appendChild(btn);
+        div.appendChild(actions);
+      }
     } else {
       body.innerHTML = md(payload.note ?? '');
       div.classList.add('note');
@@ -275,6 +557,121 @@ function addBubble(kind, payload, target = timeline) {
   updateEmptyState();
   scrollBottom();
   return div;
+}
+
+// ---------------------------------------------------------------- 选项卡（choices 围栏）
+// 模型在最终答复末尾用 ```choices 围栏输出 JSON 提问 → 渲染为可点击选项卡：
+// 推荐项带「推荐」徽标、可选自定义回答、提交/跳过；提交内容以用户消息身份走正常发送流。
+// 解析失败/结构不对 → 保持普通代码块展示（优雅回退）。所有文本经 textContent 上屏，无 XSS 面。
+
+/** 流式重渲染前捕获当前卡片状态（选择/自定义文本/已提交/已跳过），渲染后恢复。 */
+function captureChoicesState(bodyEl) {
+  if (bodyEl.dataset.choicesSkipped === '1') return { skipped: true };
+  const card = bodyEl.querySelector('.choice-card');
+  if (!card) return null;
+  return {
+    selected: [...card.querySelectorAll('.choice-option.selected')].map((o) => o.dataset.opt),
+    custom: card.querySelector('.choice-custom input')?.value ?? '',
+    submitted: card.dataset.submitted === '1',
+    skipped: false,
+  };
+}
+
+/** 将 body 中的 ```choices JSON 代码块替换为可交互选项卡；prev 为流式恢复状态。 */
+function renderChoices(bodyEl, prev = null) {
+  if (prev?.skipped) {
+    bodyEl.querySelectorAll('pre code.language-choices').forEach((c) => c.closest('pre')?.remove());
+    return;
+  }
+  for (const codeEl of [...bodyEl.querySelectorAll('pre code.language-choices')]) {
+    const pre = codeEl.closest('pre');
+    if (!pre) continue;
+    let spec;
+    try {
+      spec = JSON.parse(codeEl.textContent ?? '');
+    } catch {
+      continue; // 非法 JSON → 保持代码块
+    }
+    if (!spec || typeof spec !== 'object' || !Array.isArray(spec.options)) continue;
+    pre.replaceWith(buildChoiceCard(spec, prev));
+  }
+}
+
+function buildChoiceCard(spec, prev) {
+  const card = el('div', 'choice-card');
+  if (prev?.submitted) card.dataset.submitted = '1';
+  card.appendChild(el('div', 'choice-question', spec.question ?? ''));
+  const multi = spec.multiSelect === true;
+  const allowCustom = spec.allowCustom === true;
+  let selected = new Set(Array.isArray(prev?.selected) ? prev.selected : []);
+  const custom = el('input');
+  custom.placeholder = '输入自定义回答…';
+  if (prev?.custom) custom.value = prev.custom;
+
+  const optsWrap = el('div', 'choice-opts');
+  const sync = () => {
+    for (const row of optsWrap.querySelectorAll('.choice-option')) {
+      row.classList.toggle('selected', selected.has(row.dataset.opt));
+    }
+  };
+  for (const o of spec.options) {
+    if (!o || typeof o.label !== 'string') continue;
+    const id = String(o.id ?? o.label);
+    const row = el('div', 'choice-option');
+    row.dataset.opt = id;
+    row.appendChild(el('span', 'choice-dot'));
+    row.appendChild(el('span', 'choice-label', o.label));
+    if (o.recommended) row.appendChild(el('span', 'choice-badge', '推荐'));
+    row.addEventListener('click', () => {
+      if (card.dataset.submitted === '1') return;
+      custom.value = '';
+      if (multi) {
+        if (selected.has(id)) selected.delete(id);
+        else selected.add(id);
+      } else {
+        selected = new Set([id]);
+      }
+      sync();
+    });
+    optsWrap.appendChild(row);
+  }
+  sync();
+  const customRow = el('div', 'choice-custom');
+  customRow.appendChild(custom);
+  custom.addEventListener('input', () => {
+    if (custom.value.trim() !== '') {
+      selected.clear();
+      sync();
+    }
+  });
+
+  const actions = el('div', 'choice-actions');
+  const submit = el('button', '', '提交');
+  const skip = el('button', 'secondary', '跳过');
+  submit.addEventListener('click', () => {
+    if (card.dataset.submitted === '1' || state.streaming) return;
+    const answer = custom.value.trim()
+      || [...selected].map((id) => spec.options.find((o) => String(o.id ?? o.label) === id)?.label ?? id).join('、');
+    if (!answer) return;
+    card.dataset.submitted = '1';
+    // 选择以用户消息身份进入会话（走正常发送流：上屏 + 落盘 + 触发 Pi）
+    $('#input').value = answer;
+    void send();
+  });
+  skip.addEventListener('click', () => {
+    bodyElOf(card).dataset.choicesSkipped = '1';
+    card.remove();
+  });
+
+  card.appendChild(optsWrap);
+  if (allowCustom) card.appendChild(customRow);
+  card.appendChild(actions);
+  return card;
+}
+
+/** 卡片所在消息体（跳过状态挂在 body 上，流式重渲染可恢复）。 */
+function bodyElOf(node) {
+  return node.closest('.body') ?? timeline;
 }
 
 function addCard(cls, title, bodyNode) {
@@ -339,6 +736,23 @@ function scrollBottom() {
 
 // ---------------------------------------------------------------- 发送消息
 
+// 行内「正在思考…」提示：紧贴用户消息下方（非顶部 sticky）；助手第一条内容到达即消失
+let thinkingInline = null;
+
+function showThinkingInline() {
+  removeThinkingInline();
+  thinkingInline = el('div', 'thinking-inline', '正在思考…');
+  timeline.appendChild(thinkingInline);
+  scrollBottom();
+}
+
+function removeThinkingInline() {
+  if (thinkingInline) {
+    thinkingInline.remove();
+    thinkingInline = null;
+  }
+}
+
 // URL 意图拦截：仅当整条消息就是一个网址时本地打开（用户本人输入 = 用户意图，不经模型）；
 // 「打开 X 并做 Y」等复合请求一律交给 agent（它有 ersi_workspace_browser 工具可编排完整流程）
 const URL_ONLY_RE = /^https?:\/\/\S+$/i;
@@ -378,9 +792,11 @@ async function send() {
     return;
   }
   setStreaming(true);
+  state.streamingChatId = state.chatId; // 已有会话立即锁定；新会话由首帧回传
   $('#input').value = '';
-  resetToolGroup(); // 新用户消息 → 新工具组
-  addBubble('user', { text });
+  state.lastUserText = text; // 供「重试」按钮原样重发
+  addBubble('user', { text }); // 内部重置本轮工具组状态
+  showThinkingInline(); // 思考提示紧跟用户输入下方
 
   const res = await fetch('/api/chat/messages', {
     method: 'POST',
@@ -413,9 +829,29 @@ async function send() {
       // 首帧回传 chatId：新会话从此落到同一会话
       if (kind === 'system' && payload.chatId) {
         state.chatId = payload.chatId;
+        state.streamingChatId = payload.chatId;
         continue;
       }
-      addBubble(kind, payload);
+      removeThinkingInline(); // 有实质内容到达 → 提示退场
+      // 助手文本路由：工具执行中 → 思考独立条目（插在当前步骤前）；首个工具前 → 缓冲；
+      // 工具结束后的 → 最终答复气泡；done → 收尾「已完成 · 用时 Ns」
+      if (kind === 'assistant' && payload.delta && !payload.done) {
+        if (currentInFlight) {
+          addThinkingEntry(payload.delta);
+        } else if (!anyToolStarted) {
+          pendingThinking += payload.delta;
+        } else {
+          addBubble(kind, payload);
+        }
+      } else if (kind === 'assistant' && payload.done) {
+        if (pendingThinking && !anyToolStarted) {
+          addBubble('assistant', { delta: pendingThinking });
+          pendingThinking = '';
+        }
+        finishTurn(payload, timeline);
+      } else {
+        addBubble(kind, payload);
+      }
       // 意图识别：工具完成后在对话流中给出情境操作卡片（批准/执行/报告）
       if (kind === 'tool' && payload.phase === 'result') {
         if (payload.name === 'ersi_plan' || /runId=([A-Za-z0-9._-]+)/.test(payload.text ?? '')) {
@@ -447,10 +883,11 @@ $('#input').addEventListener('keydown', (e) => {
 
 // ---------------------------------------------------------------- 历史分页
 
-async function openChat(chatId) {
+async function openChat(chatId, createdAt) {
   state.chatId = chatId;
   state.cursor = null;
   $('#timeline').textContent = '';
+  printTimeLine(nowHHMM(createdAt));
   const { json } = await api(`/api/chat/sessions/${chatId}/messages?limit=50`);
   renderHistory(json);
   updateEmptyState();
@@ -459,7 +896,7 @@ async function openChat(chatId) {
 
 function renderHistory(page) {
   resetToolGroup();
-  for (const ev of page.messages) addBubble(ev.kind, ev.payload);
+  for (const ev of page.messages) addBubble(ev.kind, ev.payload, timeline, ev.at);
   state.cursor = page.nextCursor;
 }
 
@@ -470,7 +907,7 @@ $('#load-earlier').addEventListener('click', async () => {
   const scrollTopBefore = scroller.scrollTop;
   const heightBefore = scroller.scrollHeight;
   const wrap = el('div', 'history-page');
-  for (const ev of json.messages) addBubble(ev.kind, ev.payload, wrap);
+  for (const ev of json.messages) addBubble(ev.kind, ev.payload, wrap, ev.at);
   while (wrap.firstChild) timeline.insertBefore(wrap.firstChild, timeline.firstChild);
   scroller.scrollTop = scrollTopBefore + (scroller.scrollHeight - heightBefore);
   state.cursor = json.nextCursor;

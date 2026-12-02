@@ -1,6 +1,7 @@
 // 静态前端：路由、Content-Type、穿越防护、守卫名扫描。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -143,15 +144,15 @@ test('dreamgrad command: launcher and package bin entry exist', () => {
 
 test('tool process collapse: action labels describe what is being done, not tool names', () => {
   const js = readFileSync(join(staticDir, 'chat.js'), 'utf8');
-  assert.ok(js.includes('<details'), 'native details element used for collapse');
+  assert.ok(js.includes("el('details'"), 'native details element used for collapse');
   assert.ok(js.includes('工具过程'), 'group summary label');
   assert.ok(js.includes('toolGroup'), 'turn-grouped tool folding logic');
   assert.ok(!js.includes("addBubble('tool'"), 'no standalone tool bubble rendering');
   // 动作标签：体现「正在做什么」（参考运行命令/思考/完成形态），而非工具名
-  assert.ok(js.includes('TOOL_LABELS'), 'action label mapping exists');
-  assert.ok(js.includes("bash: '运行命令'"), 'bash → 运行命令');
-  assert.ok(js.includes("ersi_wbterm: '远端命令'"), 'ersi_wbterm → 远端命令');
-  assert.ok(js.includes("read: '阅读文件'"), 'read → 阅读文件');
+  assert.ok(js.includes('TOOL_META'), 'action label mapping exists');
+  assert.ok(js.includes("label: '运行命令'"), 'bash → 运行命令');
+  assert.ok(js.includes("label: '远端命令'"), 'ersi_wbterm → 远端命令');
+  assert.ok(js.includes("label: '阅读文件'"), 'read → 阅读文件');
   assert.ok(js.includes('完成'), 'done status per step');
   assert.ok(js.includes('进行中'), 'in-progress status per step');
   assert.ok(!js.includes('最近：${toolGroup.last}'), 'summary no longer shows raw tool names');
@@ -167,16 +168,78 @@ test('URL open intent: only pure-URL messages intercepted; compound requests go 
   assert.ok(js.includes('已在浏览器新标签页打开'), 'user feedback bubble on open');
 });
 
-test('running state: input locked, thinking indicator in display area (not next to send button)', () => {
+test('running state: input locked; inline thinking hint below the user message (no sticky, no 助手 prefix)', () => {
   const js = readFileSync(join(staticDir, 'chat.js'), 'utf8');
   const html = readFileSync(join(staticDir, 'index.html'), 'utf8');
   assert.ok(js.includes('setStreaming('), 'central streaming state helper');
   assert.ok(js.includes('.disabled = '), 'input/button locked while running');
-  assert.ok(html.includes('thinking-indicator') && html.includes('正在思考'), 'thinking indicator exists');
-  assert.ok(html.indexOf('thinking-indicator') < html.indexOf('id="timeline"'), 'indicator in display area above timeline');
-  assert.ok(!html.includes('stream-status'), 'no status marker next to send button');
-  assert.ok(js.includes('thinking-indicator'), 'indicator toggled by streaming state');
+  assert.ok(!html.includes('thinking-indicator'), 'no sticky top indicator');
+  assert.ok(js.includes('正在思考…'), 'thinking hint text');
+  assert.ok(!js.includes('（助手）正在思考'), 'no 助手 prefix');
+  const userBubbleIdx = js.indexOf("addBubble('user', { text });");
+  const thinkingIdx = js.indexOf('showThinkingInline();');
+  assert.ok(userBubbleIdx !== -1 && thinkingIdx > userBubbleIdx, 'thinking hint created after user bubble (below the input message)');
   assert.ok(js.includes('进行中'), 'tool group shows in-progress marker');
+});
+
+test('tool steps: collapsible full process with 思考/入参/结果 and expand-all', () => {
+  const js = readFileSync(join(staticDir, 'chat.js'), 'utf8');
+  assert.ok(js.includes('tool-step'), 'per-step collapsible details');
+  assert.ok(js.includes('入参'), 'args JSON section');
+  assert.ok(js.includes('结果'), 'result output section');
+  assert.ok(js.includes('思考'), 'thinking section');
+  assert.ok(js.includes('展开全部'), 'expand-all control');
+  assert.ok(js.includes('pendingThinking'), 'intro thinking buffered into first step');
+  assert.ok(js.includes('8000') || js.includes('8 * 1024'), 'result output capped');
+});
+
+test('new session prints a time line at the top of the display area', () => {
+  const js = readFileSync(join(staticDir, 'chat.js'), 'utf8');
+  assert.ok(js.includes('time-line'), 'time line element');
+  assert.ok(js.includes('printTimeLine('), 'time line renderer');
+  assert.ok(js.includes('padStart(2, \'0\')') || js.includes("padStart(2,'0')"), 'HH:MM formatting');
+});
+
+test('stream-safe markdown: raw text accumulated, whole body re-rendered per delta (no chunk parsing)', () => {
+  const js = readFileSync(join(staticDir, 'chat.js'), 'utf8');
+  assert.ok(js.includes('_raw'), 'raw markdown accumulation');
+  assert.ok(!js.includes('innerHTML += md('), 'no per-chunk markdown parsing (breaks tables/code fences)');
+});
+
+test('reference-style process display: 执行了命令 header, 已完成 footer, icon + smart description', () => {
+  const js = readFileSync(join(staticDir, 'chat.js'), 'utf8');
+  assert.ok(js.includes('执行了命令'), 'group header text');
+  assert.ok(js.includes('已完成，用时'), 'turn completion footer with duration');
+  assert.ok(js.includes('describeCommand('), 'smart command description');
+  assert.ok(js.includes('列出'), 'ls → 列出 template');
+  assert.ok(js.includes('💭'), 'thinking icon');
+  assert.ok(js.includes('⌨'), 'run-command icon');
+  // 只保留思考与运行命令两个图标
+  assert.ok(!js.includes('🛰') && !js.includes('📄') && !js.includes('🌐') && !js.includes('🔐'), 'no other step icons');
+  assert.ok(js.includes('addThinkingEntry('), 'thinking as independent entries');
+});
+
+test('collapse glyphs: plain chevron > rotating to v, all collapsibles default-collapsed', () => {
+  const css = readFileSync(join(staticDir, 'chat.css'), 'utf8');
+  const js = readFileSync(join(staticDir, 'chat.js'), 'utf8');
+  assert.ok(css.includes("content: '>'"), 'simple chevron glyph');
+  assert.ok(css.includes('rotate(90deg)'), 'chevron rotates when open');
+  assert.ok(!css.includes('▸') && !js.includes('▸'), 'no fancy triangle glyphs');
+  assert.ok(js.includes('tool-think') && js.includes('tool-step'), 'thinking + command steps are details (collapsed by default)');
+});
+
+test('model-error visibility: retry button attached to retryable system errors, last message kept', () => {
+  const js = readFileSync(join(staticDir, 'chat.js'), 'utf8');
+  assert.ok(js.includes('retryable'), 'retryable flag handled');
+  assert.ok(js.includes('重试'), 'retry button rendered');
+  assert.ok(js.includes('lastUserText'), 'last user message stored for resend');
+});
+
+test('no hidden overflow: always-visible scrollbars, wide tables scroll horizontally, step details uncapped', () => {
+  const css = readFileSync(join(staticDir, 'chat.css'), 'utf8');
+  assert.ok(css.includes('::-webkit-scrollbar'), 'visible scrollbar styling');
+  assert.ok(/\.body table\s*\{[^}]*overflow-x:\s*auto/s.test(css), 'tables scroll horizontally inside bubble');
+  assert.ok(/\.step-section-content\s*\{[^}]*max-height:\s*none/s.test(css), 'step detail content not height-capped');
 });
 
 test('brand: DreamGrad logo icon and vision slogan', () => {
@@ -230,4 +293,125 @@ test('sidebar: rice-paper background and collapsible history', () => {
   assert.ok(/#sidebar[^{]*\{[^}]*var\(--paper\)/s.test(css), 'sidebar uses paper background');
   assert.ok(html.includes('id="history"') && html.includes('<details'), 'history section is collapsible');
   assert.ok(html.indexOf('id="history"') < html.indexOf('id="session-list"'), 'session list inside collapsible history');
+});
+
+test('markdown typography: heading hierarchy, lists, blockquote, inline/block code, table styling in .body', () => {
+  const css = readFileSync(join(staticDir, 'chat.css'), 'utf8');
+  assert.ok(/\.body h1\s*\{[^}]*font-size:\s*2[01]px/s.test(css), 'h1 sized');
+  assert.ok(/\.body h2\s*\{[^}]*border-bottom/s.test(css), 'h2 section divider');
+  assert.ok(/\.body h3\s*\{[^}]*font-size/s.test(css), 'h3 sized');
+  assert.ok(/\.body ul,\s*\.body ol\s*\{[^}]*padding-left:\s*2[0-9]px/s.test(css), 'lists indented');
+  assert.ok(/\.body ul\s*\{[^}]*list-style:\s*disc/s.test(css), 'bullet markers restored');
+  assert.ok(/\.body ol\s*\{[^}]*list-style:\s*decimal/s.test(css), 'numbered markers restored');
+  assert.ok(/\.body blockquote\s*\{[^}]*border-left:\s*3px/s.test(css), 'blockquote left bar');
+  assert.ok(/\.body code\s*\{[^}]*background:/s.test(css), 'inline code background');
+  assert.ok(/\.body pre\s*\{[^}]*border:\s*1px/s.test(css), 'code block bordered');
+  assert.ok(/\.body pre code\s*\{[^}]*background:\s*none/s.test(css), 'pre code not double-boxed');
+  assert.ok(/\.body th\s*\{[^}]*background:/s.test(css), 'table header background');
+});
+
+test('flat final answer: assistant message has no card layering (no bg/border/shadow, full width)', () => {
+  const css = readFileSync(join(staticDir, 'chat.css'), 'utf8');
+  assert.ok(/\.msg\.assistant\s*\{[^}]*background:\s*none/s.test(css), 'no bubble background');
+  assert.ok(/\.msg\.assistant\s*\{[^}]*border:\s*none/s.test(css), 'no bubble border');
+  assert.ok(/\.msg\.assistant\s*\{[^}]*box-shadow:\s*none/s.test(css), 'no bubble shadow');
+  assert.ok(/\.msg\.assistant\s*\{[^}]*max-width:\s*100%/s.test(css), 'full width, not capped at 76%');
+});
+
+test('user message meta: timestamp + 你 label above user bubble, from event time', () => {
+  const js = readFileSync(join(staticDir, 'chat.js'), 'utf8');
+  assert.ok(js.includes('msg-meta'), 'meta element class');
+  assert.ok(js.includes('（你）'), 'identity label');
+  assert.ok(js.includes('nowHHMM(at)'), 'time derived from event time (history-aware)');
+});
+
+test('choice cards: choices fenced JSON renders clickable options, falls back to code block on bad JSON', () => {
+  const js = readFileSync(join(staticDir, 'chat.js'), 'utf8');
+  assert.ok(js.includes('language-choices'), 'choices fence language detected');
+  assert.ok(js.includes('renderChoices('), 'choices renderer hooked into bubble render');
+  assert.ok(js.includes('captureChoicesState('), 'streaming re-render preserves selection/custom text');
+  assert.ok(js.includes('choice-card'), 'card element built');
+  assert.ok(js.includes('推荐'), 'recommended badge');
+  assert.ok(js.includes('提交') && js.includes('跳过'), 'submit + skip actions');
+  assert.ok(js.includes('输入自定义回答'), 'custom answer input placeholder');
+  const css = readFileSync(join(staticDir, 'chat.css'), 'utf8');
+  assert.ok(css.includes('.choice-card'), 'card styled');
+  assert.ok(css.includes('.choice-option.selected'), 'selected option state styled');
+});
+
+test('history: empty done event renders no empty bubble', () => {
+  const js = readFileSync(join(staticDir, 'chat.js'), 'utf8');
+  assert.ok(js.includes('不渲染气泡'), 'empty done guard present');
+});
+
+test('chat.js parses as an ES module (syntax error = blank page guard)', () => {
+  const src = readFileSync(join(staticDir, 'chat.js'), 'utf8');
+  const r = spawnSync(process.execPath, ['--check', '--input-type=module'], { input: src, encoding: 'utf8' });
+  assert.equal(r.status, 0, `chat.js syntax error:\n${r.stderr}`);
+});
+
+test('fmt.js: duration 分+秒 format and token K rounding (harness style)', async () => {
+  const { formatDuration, formatTokens } = await import('../src/web/static/fmt.js');
+  assert.equal(formatDuration(86), '1分26秒');
+  assert.equal(formatDuration(59), '59s');
+  assert.equal(formatDuration(120), '2分');
+  assert.equal(formatDuration(61), '1分1秒');
+  assert.equal(formatTokens(149234), '149K');
+  assert.equal(formatTokens(999), '999');
+});
+
+test('harness process display: auto-open while running, auto-collapse to 已完成，用时 line on completion', () => {
+  const js = readFileSync(join(staticDir, 'chat.js'), 'utf8');
+  assert.ok(js.includes('details.open = true'), 'process auto-opens on first tool of turn');
+  assert.ok(js.includes('details.open = false'), 'process force-collapses on completion');
+  assert.ok(js.includes('formatDuration('), 'duration formatted 分+秒');
+  assert.ok(js.includes("import { formatDuration"), 'fmt helpers imported as module');
+  const css = readFileSync(join(staticDir, 'chat.css'), 'utf8');
+  assert.ok(/\.tool-group\s*\{[^}]*background:\s*none/s.test(css), 'tool group flat (no card background)');
+  assert.ok(/\.tool-group\s*\{[^}]*border:\s*none/s.test(css), 'tool group flat (no card border)');
+  assert.ok(/\.tool-group\s*\{[^}]*box-shadow:\s*none/s.test(css), 'tool group flat (no card shadow)');
+  assert.ok(css.includes('.tool-group:not([open]) .expand-all'), 'expand-all link only visible when open');
+});
+
+test('usage line: 用量 N tok · HH:MM rendered at bottom of final answer, from done payload tokens', () => {
+  const js = readFileSync(join(staticDir, 'chat.js'), 'utf8');
+  assert.ok(js.includes('用量'), 'usage label');
+  assert.ok(js.includes('formatTokens('), 'token K rounding');
+  assert.ok(js.includes('payload.tokens'), 'tokens read from done payload');
+  assert.ok(js.includes('usage-line'), 'usage line element');
+  const css = readFileSync(join(staticDir, 'chat.css'), 'utf8');
+  assert.ok(css.includes('.usage-line'), 'usage line styled');
+});
+
+test('session row menu: per-row ⋯ trigger, rename via prompt, in-menu delete confirm', () => {
+  const js = readFileSync(join(staticDir, 'chat.js'), 'utf8');
+  const html = readFileSync(join(staticDir, 'index.html'), 'utf8');
+  const css = readFileSync(join(staticDir, 'chat.css'), 'utf8');
+  assert.ok(js.includes('renderSessionList('), 'single list renderer shared by loadSessions/show-more');
+  assert.ok(js.includes('⋯'), 'menu trigger glyph');
+  assert.ok(js.includes("window.prompt(") && js.includes('/rename'), 'rename via prompt → rename endpoint');
+  assert.ok(js.includes("method: 'DELETE'"), 'delete via DELETE endpoint');
+  assert.ok(js.includes('确定删除这个会话？'), 'in-menu delete confirm');
+  assert.ok(js.includes('state.chatId === c.chatId'), 'active-chat branch (reset on delete / disable while streaming)');
+  assert.ok(js.includes('getBoundingClientRect') && js.includes('Math.min'), 'menu anchored to button rect, viewport-clamped');
+  assert.ok(html.includes('id="session-menu"'), 'shared popover menu element');
+  assert.ok(css.includes('session-menu') && css.includes('session-more'), 'menu + trigger styles');
+});
+
+test('session menu error/guard contracts: streaming chatId tracked, failures surfaced, toggle closes', () => {
+  const js = readFileSync(join(staticDir, 'chat.js'), 'utf8');
+  assert.ok(js.includes('state.streamingChatId = payload.chatId'), 'streaming chatId captured from system frame');
+  assert.ok(js.includes('state.streaming && state.streamingChatId === c.chatId'), 'delete disabled for the streaming chat, not the viewed one');
+  assert.ok(js.includes('重命名失败') && js.includes('删除失败'), 'rename/delete failures surfaced to the user');
+  assert.ok(js.includes(".closest('.session-more')"), 'outside-close skips the trigger button (mouse toggle works)');
+  const delFn = js.indexOf('async function confirmDeleteChat(c)');
+  const closeIdx = js.indexOf('closeSessionMenu();', delFn);
+  const apiIdx = js.indexOf('`/api/chat/sessions/${c.chatId}`', delFn);
+  assert.ok(closeIdx !== -1 && apiIdx !== -1 && closeIdx < apiIdx, 'delete closes menu before awaiting API (no stuck menu on 401)');
+});
+
+test('session row: long title keeps ellipsis in the new row layout', () => {
+  const css = readFileSync(join(staticDir, 'chat.css'), 'utf8');
+  assert.ok(/.session-title\s*\{[^}]*overflow:\s*hidden/.test(css), 'title span clips with overflow hidden');
+  assert.ok(/.session-title\s*\{[^}]*text-overflow:\s*ellipsis/.test(css), 'title span keeps ellipsis');
 });

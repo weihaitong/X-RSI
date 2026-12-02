@@ -304,3 +304,71 @@ test('jobs SSE: emits phase frame and closes on terminal', async () => {
   assert.equal(frames[0].kind, 'job');
   assert.equal(frames[0].payload.phase, 'completed');
 });
+
+test('open mode (loopback no-token): APIs reachable without cookie; CSRF/Origin guards kept', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'ersi-srv-open-'));
+  const secrets = newBootSecrets();
+  const deps = { hub: fakeHub(), spawnImpl: () => ({ pid: 99999, unref() {} }) };
+  const srv = await createWebServer({ stateRoot: root, secrets, host: '127.0.0.1', port: 0, deps, openMode: true });
+  openServers.push(srv.server);
+  const sessions = await fetch(`${srv.url}/api/chat/sessions`);
+  assert.equal(sessions.status, 200, 'sessions reachable without session cookie');
+  const noCsrf = await fetch(`${srv.url}/api/chat/events`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ kind: 'user', payload: { text: 'x' } }),
+  });
+  assert.equal(noCsrf.status, 403, 'CSRF header still required in open mode');
+  const badOrigin = await fetch(`${srv.url}/api/chat/events`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-requested-with': CSRF, origin: 'https://evil.example' },
+    body: JSON.stringify({ kind: 'user', payload: { text: 'x' } }),
+  });
+  assert.equal(badOrigin.status, 403, 'cross-origin mutation still rejected in open mode');
+  const ok = await fetch(`${srv.url}/api/chat/events`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-requested-with': CSRF },
+    body: JSON.stringify({ kind: 'user', payload: { text: 'x' } }),
+  });
+  assert.equal(ok.status, 200, 'same-origin mutation with CSRF header passes in open mode');
+});
+
+test('chat rename: title updated (trimmed), order stable, guarded 400/404/403', async () => {
+  const { srv, secrets } = await startServer();
+  const login = await req(`${srv.url}/api/auth/login`, { method: 'POST', body: { token: secrets.token }, csrf: false });
+  const cookie = cookieValue(login.cookies);
+  await req(`${srv.url}/api/chat/events`, { method: 'POST', body: { chatId: 'c1', kind: 'user', payload: { text: 'x' } }, cookie });
+  await req(`${srv.url}/api/chat/events`, { method: 'POST', body: { chatId: 'c2', kind: 'user', payload: { text: 'x' } }, cookie });
+  const before = await req(`${srv.url}/api/chat/sessions`, { cookie });
+  const ok = await req(`${srv.url}/api/chat/sessions/c1/rename`, { method: 'POST', body: { title: ' 新标题 ' }, cookie });
+  assert.equal(ok.status, 200);
+  const after = await req(`${srv.url}/api/chat/sessions`, { cookie });
+  assert.equal(after.json.find((c) => c.chatId === 'c1').title, '新标题', 'title stored trimmed');
+  assert.equal(after.json.find((c) => c.chatId === 'c1').updatedAt, before.json.find((c) => c.chatId === 'c1').updatedAt, 'rename does not bump updatedAt');
+  assert.deepEqual(after.json.map((c) => c.chatId), before.json.map((c) => c.chatId), 'order unchanged');
+  assert.equal((await req(`${srv.url}/api/chat/sessions/c1/rename`, { method: 'POST', body: { title: '   ' }, cookie })).status, 400, 'blank title');
+  assert.equal((await req(`${srv.url}/api/chat/sessions/c1/rename`, { method: 'POST', body: { title: 'x'.repeat(41) }, cookie })).status, 400, 'title too long');
+  assert.equal((await req(`${srv.url}/api/chat/sessions/bad%2Fid/rename`, { method: 'POST', body: { title: 't' }, cookie })).status, 400, 'invalid chat-id');
+  assert.equal((await req(`${srv.url}/api/chat/sessions/nope/rename`, { method: 'POST', body: { title: 't' }, cookie })).status, 404, 'unknown chat');
+  assert.equal((await req(`${srv.url}/api/chat/sessions/c1/rename`, { method: 'POST', body: { title: 't' }, cookie, csrf: false })).status, 403, 'csrf required');
+  assert.equal((await req(`${srv.url}/api/chat/sessions/c1/rename`, { method: 'POST', body: { title: 't' } })).status, 401, 'auth required');
+});
+
+test('chat delete: meta + JSONL removed; recreated chatId restarts at seq 1', async () => {
+  const { srv, secrets, root } = await startServer();
+  const login = await req(`${srv.url}/api/auth/login`, { method: 'POST', body: { token: secrets.token }, csrf: false });
+  const cookie = cookieValue(login.cookies);
+  await req(`${srv.url}/api/chat/events`, { method: 'POST', body: { chatId: 'c1', kind: 'user', payload: { text: 'x' } }, cookie });
+  const file = join(root, 'web', 'chats', 'admin', 'c1.jsonl');
+  assert.ok(existsSync(file), 'jsonl exists before delete');
+  const ok = await req(`${srv.url}/api/chat/sessions/c1`, { method: 'DELETE', body: {}, cookie });
+  assert.equal(ok.status, 200);
+  assert.ok(!existsSync(file), 'jsonl removed from disk');
+  const list = await req(`${srv.url}/api/chat/sessions`, { cookie });
+  assert.ok(!list.json.some((c) => c.chatId === 'c1'), 'meta removed from index');
+  assert.equal((await req(`${srv.url}/api/chat/sessions/c1`, { method: 'DELETE', body: {}, cookie })).status, 404, 'double delete');
+  assert.equal((await req(`${srv.url}/api/chat/sessions/bad%2Fid`, { method: 'DELETE', body: {}, cookie })).status, 400, 'invalid chat-id');
+  assert.equal((await req(`${srv.url}/api/chat/sessions/c1`, { method: 'DELETE', body: {}, cookie, csrf: false })).status, 403, 'csrf required');
+  const re = await req(`${srv.url}/api/chat/events`, { method: 'POST', body: { chatId: 'c1', kind: 'user', payload: { text: 'x' } }, cookie });
+  assert.equal(re.json.seq, 1, 'same chatId recreated starts at seq 1 (seqCache cleared)');
+});

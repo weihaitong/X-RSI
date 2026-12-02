@@ -205,7 +205,7 @@ async function cmdWeb(host: string | undefined, port: string | undefined, token:
     fail(e instanceof Error ? e.message : String(e), 2);
   }
   process.stdout.write(`web console: ${res.url}\n`);
-  process.stdout.write(`boot token: ${res.bootToken}\n`);
+  if (!res.openMode) process.stdout.write(`boot token: ${res.bootToken}\n`);
   process.stdout.write(`state root: ${res.stateRoot}\n`);
   const shutdown = () => {
     // 活跃连接（含长连 SSE）立即断开；2s 兜底强退；job 为 detached 不受影响

@@ -9,7 +9,7 @@ import { dirname, extname, join } from 'node:path';
 import { resolveLlmRsiPath } from '../config.ts';
 import { checkOrigin, requireCsrf, issueSessionCookie, verifyBootToken, verifySessionCookie, type BootSecrets } from './auth.ts';
 import { resolveArtifact } from './artifacts.ts';
-import { appendChatEvent, listChats, readChatEvents, touchChat } from './history.ts';
+import { appendChatEvent, deleteChat, listChats, readChatEvents, renameChat, touchChat } from './history.ts';
 import { tailJobLog } from './jobs.ts';
 import { opApprove, opDraft, opGate, opPlan, opRun, opResume, opStatus, validateRunId, type WebOpsCtx } from './ops.ts';
 import type { PiHub } from './pi-hub.ts';
@@ -31,6 +31,8 @@ export type WebServerOpts = {
   host: string;
   port: number;
   deps: WebServerDeps;
+  /** 免登录模式：loopback + 未配置 token 时由 launch 层开启；CSRF/Origin 校验仍然生效。 */
+  openMode?: boolean;
 };
 
 type Json = Record<string, unknown>;
@@ -80,7 +82,7 @@ function sseWrite(res: ServerResponse, kind: string, payload: unknown): void {
 }
 
 export async function createWebServer(opts: WebServerOpts): Promise<{ server: ReturnType<typeof createServer>; url: string }> {
-  const { stateRoot, secrets, host, deps } = opts;
+  const { stateRoot, secrets, host, deps, openMode } = opts;
   const now = deps.now ?? (() => Date.now());
   const opsCtx: WebOpsCtx = { stateRoot, secrets, now, spawnImpl: deps.spawnImpl };
 
@@ -96,7 +98,8 @@ export async function createWebServer(opts: WebServerOpts): Promise<{ server: Re
         }
       });
 
-      const sessionUser = (): string | null => verifySessionCookie(secrets.cookieKey, parseCookies(req)[COOKIE_NAME], now());
+      // open 模式（loopback 无 token）：身份固定 admin，免登录；CSRF/Origin 校验照常
+      const sessionUser = (): string | null => (openMode ? 'admin' : verifySessionCookie(secrets.cookieKey, parseCookies(req)[COOKIE_NAME], now()));
       const requireAuth = (): string | null => {
         const user = sessionUser();
         if (user === null) {
@@ -211,6 +214,42 @@ export async function createWebServer(opts: WebServerOpts): Promise<{ server: Re
         }
         const page = await readChatEvents(stateRoot, user, chatId, { limit, beforeId });
         sendJson(res, 200, { messages: page.events, hasMore: page.hasMore, nextCursor: page.nextCursor });
+        return;
+      }
+      if (req.method === 'POST' && segments.length === 5 && segments[0] === 'api' && segments[1] === 'chat' && segments[2] === 'sessions' && segments[4] === 'rename') {
+        const user = requireMutationGuard();
+        if (user === null) return;
+        const chatId = segments[3];
+        if (!/^[A-Za-z0-9._-]{1,64}$/.test(chatId)) {
+          sendJson(res, 400, { error: 'invalid chat-id' });
+          return;
+        }
+        const body = await readBody(req);
+        const title = typeof body?.title === 'string' ? body.title.trim() : '';
+        if (!title || title.length > 40) {
+          sendJson(res, 400, { error: 'title must be non-empty and <= 40 chars' });
+          return;
+        }
+        if (!(await renameChat(stateRoot, user, chatId, title))) {
+          sendJson(res, 404, { error: 'chat not found' });
+          return;
+        }
+        sendJson(res, 200, {});
+        return;
+      }
+      if (req.method === 'DELETE' && segments.length === 4 && segments[0] === 'api' && segments[1] === 'chat' && segments[2] === 'sessions') {
+        const user = requireMutationGuard();
+        if (user === null) return;
+        const chatId = segments[3];
+        if (!/^[A-Za-z0-9._-]{1,64}$/.test(chatId)) {
+          sendJson(res, 400, { error: 'invalid chat-id' });
+          return;
+        }
+        if (!(await deleteChat(stateRoot, user, chatId))) {
+          sendJson(res, 404, { error: 'chat not found' });
+          return;
+        }
+        sendJson(res, 200, {});
         return;
       }
 
@@ -333,6 +372,7 @@ export async function createWebServer(opts: WebServerOpts): Promise<{ server: Re
         '/': 'index.html',
         '/chat.js': 'chat.js',
         '/chat.css': 'chat.css',
+        '/fmt.js': 'fmt.js',
         '/logo.png': 'logo.png',
         '/vendor/marked.min.js': join('vendor', 'marked.min.js'),
         '/vendor/dompurify.min.js': join('vendor', 'dompurify.min.js'),

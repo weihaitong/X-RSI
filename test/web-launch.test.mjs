@@ -105,17 +105,14 @@ test('configured token: server starts and login accepts it', async () => {
   await new Promise((r) => w.child.on('exit', r));
 });
 
-test('no token on loopback: random boot token printed and usable', async () => {
+test('no token on loopback: open mode — no boot token printed, chat API reachable without login', async () => {
   const root = tmpStateRoot();
   const w = spawnWeb(['--port', '0', '--state-root', root]);
   await w.wait();
   const url = /web console: (http:\/\/[^\s]+)/.exec(w.log.stdout)[1];
-  const boot = /boot token: (\S+)/.exec(w.log.stdout)[1];
-  assert.ok(boot.length >= 32);
-  const res = await fetch(`${url}/api/auth/login`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ token: boot }) });
-  assert.equal(res.status, 200);
-  const bad = await fetch(`${url}/api/auth/login`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ token: 'wrong' }) });
-  assert.equal(bad.status, 401);
+  assert.ok(!w.log.stdout.includes('boot token'), 'no boot token printed in open mode');
+  const res = await fetch(`${url}/api/chat/sessions`);
+  assert.equal(res.status, 200, 'chat API reachable without login');
   w.child.kill('SIGTERM');
   await new Promise((r) => w.child.on('exit', r));
 });

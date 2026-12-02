@@ -1,6 +1,6 @@
 // 鉴权：启动 token（登录凭据）+ 签名会话 cookie + Origin/Host/CSRF 校验。
-// 三个秘密（token/cookieKey/gateKey）每次启动随机生成；无配置 token 时由 launch 层
-// 生成随机 token 并打印（对齐参考实现的 BootCapabilityToken 模式），loopback 也不留免登录分支。
+// 三个秘密（token/cookieKey/gateKey）每次启动随机生成；登录矩阵：
+// loopback + 未配置 token → open 模式免登录（launch 层开关）；配置 token 或非 loopback → 需登录。
 
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 
