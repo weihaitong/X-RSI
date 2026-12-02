@@ -47,6 +47,18 @@ const state = {
   busy: false,
 };
 
+/** 运行中状态：锁输入框、显示状态行、工具组「进行中」标记随 streaming 联动。 */
+function setStreaming(on) {
+  state.streaming = on;
+  $('#input').disabled = on;
+  $('#send').disabled = on;
+  $('#stream-status').classList.toggle('hidden', !on);
+  if (!on && toolGroup) {
+    const s = toolGroup.details.querySelector('summary');
+    s.textContent = s.textContent.replace(' · 进行中', '');
+  }
+}
+
 // ---------------------------------------------------------------- 登录
 
 function showLogin() {
@@ -148,7 +160,8 @@ function addToolItem(payload, target = timeline) {
   toolGroup.list.appendChild(item);
   toolGroup.count += 1;
   toolGroup.last = name;
-  toolGroup.details.querySelector('summary').textContent = `🛠 工具过程（${toolGroup.count} 步）· 最近：${toolGroup.last}`;
+  const running = state.streaming ? ' · 进行中' : '';
+  toolGroup.details.querySelector('summary').textContent = `🛠 工具过程（${toolGroup.count} 步）· 最近：${toolGroup.last}${running}`;
   scrollBottom();
 }
 
@@ -248,15 +261,13 @@ function scrollBottom() {
 
 // ---------------------------------------------------------------- 发送消息
 
-// URL 意图拦截：纯网址或「打开/访问 <url>」→ 直接开浏览器（用户本人输入 = 用户意图，不经模型）
+// URL 意图拦截：仅当整条消息就是一个网址时本地打开（用户本人输入 = 用户意图，不经模型）；
+// 「打开 X 并做 Y」等复合请求一律交给 agent（它有 ersi_workspace_browser 工具可编排完整流程）
 const URL_ONLY_RE = /^https?:\/\/\S+$/i;
-const OPEN_INTENT_RE = /^(?:请|请帮我|帮我)?\s*(?:打开|访问)(?:网址|链接|这个链接|网站|下)?\s*(https?:\/\/\S+)/i;
 
 function extractOpenUrl(text) {
   const t = text.trim();
-  if (URL_ONLY_RE.test(t)) return t;
-  const m = OPEN_INTENT_RE.exec(t);
-  return m ? m[1] : null;
+  return URL_ONLY_RE.test(t) ? t : null;
 }
 
 async function maybeOpenUrl(text) {
@@ -287,7 +298,7 @@ async function send() {
     $('#input').value = '';
     return;
   }
-  state.streaming = true;
+  setStreaming(true);
   $('#input').value = '';
   resetToolGroup(); // 新用户消息 → 新工具组
   addBubble('user', { text });
@@ -299,12 +310,12 @@ async function send() {
   });
   if (res.status === 401) {
     showLogin();
-    state.streaming = false;
+    setStreaming(false);
     return;
   }
   if (!res.ok) {
     addBubble('system', { error: `请求失败 ${res.status}` });
-    state.streaming = false;
+    setStreaming(false);
     return;
   }
   const reader = res.body.getReader();
@@ -342,7 +353,7 @@ async function send() {
       }
     }
   }
-  state.streaming = false;
+  setStreaming(false);
   await loadSessions();
 }
 

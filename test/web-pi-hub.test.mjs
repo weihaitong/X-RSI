@@ -4,7 +4,14 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { createPiHub } from '../src/web/pi-hub.ts';
+import { createPiHub, ERSI_CHAT_GUIDE } from '../src/web/pi-hub.ts';
+
+test('ERSI_CHAT_GUIDE: operations guide for the chat brain (tool-first, no credential fill, human gate)', () => {
+  assert.ok(ERSI_CHAT_GUIDE.includes('ersi_workspace_browser'), 'workspace browser flow named');
+  assert.ok(ERSI_CHAT_GUIDE.includes('不代填凭据'), 'no credential filling rule');
+  assert.ok(ERSI_CHAT_GUIDE.includes('优先用专属工具'), 'tool-first guidance (fewer useless attempts)');
+  assert.ok(ERSI_CHAT_GUIDE.includes('冻结/执行/续跑'), 'human gate invariant stated');
+});
 
 const repoRoot = resolve(import.meta.dirname, '..');
 

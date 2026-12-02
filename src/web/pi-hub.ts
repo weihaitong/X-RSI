@@ -3,7 +3,7 @@
 // customTools = jail 读四件套 + ersi_* 注册表——Pi 会话无任何写类内置工具。
 // SDK 调用经 PiHubBindings 注入化（可单测）；生产绑定用 createAgentSession。
 
-import { createAgentSession, SessionManager } from '@earendil-works/pi-coding-agent';
+import { createAgentSession, DefaultResourceLoader, getAgentDir, SessionManager } from '@earendil-works/pi-coding-agent';
 import { dirname, join, resolve } from 'node:path';
 import { appendChatEvent, type WebChatEvent } from './history.ts';
 import { ersiToolRegistry } from './tools.ts';
@@ -21,14 +21,30 @@ export type PiHubBindings = {
   createSession(opts: { cwd: string; sessionDir: string; customTools: unknown[]; tools: string[] }): Promise<PiSessionLike>;
 };
 
+/** 聊天大脑的操作指引：专属工具优先、人在环登录流、人工门底线（追加到默认 system prompt）。 */
+export const ERSI_CHAT_GUIDE = `## DreamGrad 操作指引（E-RSI 推理引擎自优化闭环）
+
+- 你运行在 DreamGrad 操作台中，拥有 E-RSI 专属工具：ersi_plan / ersi_show_draft / ersi_draft_remove / ersi_draft_add / ersi_status / ersi_report / ersi_wbterm / ersi_workspace_browser / ersi_wbterm_auth。
+- 登录/凭证类任务标准流：ersi_workspace_browser open 打开登录页 → 请用户在弹出窗口完成登录（绝不代填凭据、绝不读取凭据字段）→ 用户确认后 ersi_wbterm_auth sync → ersi_wbterm_auth login <service> --name <n> → ersi_wbterm exec 'hostname' 验证。
+- 变更底线：计划冻结/执行/续跑只能由用户在浏览器界面点击确认；你只能准备草稿并引导用户操作，不能绕过。
+- 优先用专属工具完成任务，不要无谓地 ls/find/grep 探索文件系统；远端命令优先 ersi_wbterm（自动 pod 身份核对）。
+- 回复简洁，用中文。`;
+
 export function defaultPiHubBindings(): PiHubBindings {
   return {
     createSession: async (opts) => {
       // continueRecent：目录有会话则续（历史可续），无会话则开新 —— 空目录安全（SDK 返回 fresh manager）
       const sessionManager = SessionManager.continueRecent(opts.cwd, opts.sessionDir);
+      const resourceLoader = new DefaultResourceLoader({
+        cwd: opts.cwd,
+        agentDir: getAgentDir(),
+        appendSystemPromptOverride: (base) => [...base, ERSI_CHAT_GUIDE],
+      });
+      await resourceLoader.reload();
       const { session } = await createAgentSession({
         cwd: opts.cwd,
         sessionManager,
+        resourceLoader,
         customTools: opts.customTools as never[],
         tools: opts.tools, // 全能力 Agent：内置工具全开 + ersi_*（模式匹配）启用
       });

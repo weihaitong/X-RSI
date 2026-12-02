@@ -148,12 +148,22 @@ test('tool process collapse: tool events fold into a collapsible group, not per-
   assert.ok(!js.includes("addBubble('tool'"), 'no standalone tool bubble rendering');
 });
 
-test('URL open intent: client intercepts http(s) URLs and opens browser, scheme-guarded', () => {
+test('URL open intent: only pure-URL messages intercepted; compound requests go to the agent', () => {
   const js = readFileSync(join(staticDir, 'chat.js'), 'utf8');
   assert.ok(js.includes("window.open(url, '_blank', 'noopener')"), 'opens in new tab');
   assert.ok(js.includes('extractOpenUrl(') && js.includes('maybeOpenUrl('), 'URL intent intercepted in send path');
   assert.ok(js.includes('URL_ONLY_RE = /^https?'), 'only http/https schemes accepted');
-  assert.ok(js.includes('OPEN_INTENT_RE'), '「打开/访问 <url>」intent recognized');
+  assert.ok(!js.includes('OPEN_INTENT_RE'), 'no pattern-based interception of compound requests (「打开 X 并…」交给 agent)');
   assert.ok(!js.includes('file://'), 'no local file scheme');
   assert.ok(js.includes('已在浏览器新标签页打开'), 'user feedback bubble on open');
+});
+
+test('running state: input locked while agent runs, visible status, tool group shows 进行中', () => {
+  const js = readFileSync(join(staticDir, 'chat.js'), 'utf8');
+  const html = readFileSync(join(staticDir, 'index.html'), 'utf8');
+  assert.ok(js.includes('setStreaming('), 'central streaming state helper');
+  assert.ok(js.includes('.disabled = '), 'input/button locked while running');
+  assert.ok(html.includes('stream-status'), 'visible running status element');
+  assert.ok(js.includes('运行中'), 'running placeholder/status text');
+  assert.ok(js.includes('进行中'), 'tool group shows in-progress marker');
 });
