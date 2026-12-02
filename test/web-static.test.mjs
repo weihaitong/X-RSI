@@ -91,3 +91,32 @@ test('client contract: chat.js reads history as json.messages and captures chatI
   assert.ok(js.includes('payload.chatId'), 'chatId captured from system frame');
   assert.ok(js.includes('state.chatId = payload.chatId'), 'new chat stores server-assigned id');
 });
+
+test('brand: product name is DreamGrad across the UI', () => {
+  const html = readFileSync(join(staticDir, 'index.html'), 'utf8');
+  assert.ok(html.includes('DreamGrad'), 'brand name present in index.html');
+  assert.ok(html.includes('<title>DreamGrad'), 'page title');
+  assert.ok(!html.includes('E-RSI 操作台'), 'stale brand removed');
+});
+
+test('theme: white minimal palette (light background, white panels)', () => {
+  const css = readFileSync(join(staticDir, 'chat.css'), 'utf8');
+  assert.ok(/--bg:\s*#f[0-9a-f]{5}/i.test(css), 'light page background');
+  assert.ok(/--panel:\s*#fff/i.test(css), 'white panels');
+  assert.ok(!/--bg:\s*#0f1216/i.test(css), 'dark theme removed');
+});
+
+test('layout: sidebar (history + new chat) left, composer at bottom of main', () => {
+  const html = readFileSync(join(staticDir, 'index.html'), 'utf8');
+  const sidebarIdx = html.indexOf('id="sidebar"');
+  const mainIdx = html.indexOf('id="main"');
+  assert.ok(sidebarIdx !== -1 && mainIdx !== -1, 'sidebar and main exist');
+  assert.ok(sidebarIdx < mainIdx, 'sidebar before main (left column)');
+  const sessionIdx = html.indexOf('id="session-list"');
+  const newChatIdx = html.indexOf('id="new-chat"');
+  assert.ok(sessionIdx > sidebarIdx && sessionIdx < mainIdx, 'history list inside sidebar');
+  assert.ok(newChatIdx > sidebarIdx && newChatIdx < mainIdx, 'new chat button inside sidebar');
+  const composerIdx = html.indexOf('id="composer"');
+  const timelineIdx = html.indexOf('id="timeline"');
+  assert.ok(timelineIdx > mainIdx && composerIdx > timelineIdx, 'composer below timeline (bottom chat window)');
+});
