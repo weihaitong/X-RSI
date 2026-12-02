@@ -53,6 +53,7 @@ function setStreaming(on) {
   $('#input').disabled = on;
   $('#send').disabled = on;
   $('#thinking-indicator').classList.toggle('hidden', !on);
+  updateEmptyState();
   if (!on && toolGroup) {
     const s = toolGroup.details.querySelector('summary');
     s.textContent = s.textContent.replace(' · 进行中', '');
@@ -126,11 +127,18 @@ $('#new-chat').addEventListener('click', () => {
   state.cursor = null;
   $('#timeline').textContent = '';
   $('#load-earlier').classList.add('hidden');
+  updateEmptyState();
 });
 
 // ---------------------------------------------------------------- 时间线渲染
 
 const timeline = $('#timeline');
+
+/** 空会话展示大 logo + 愿景；有内容后隐藏。 */
+function updateEmptyState() {
+  const hasContent = timeline.children.length > 0 || state.streaming;
+  $('#empty-state').classList.toggle('hidden', hasContent);
+}
 
 // 工具过程折叠：turn 内连续工具事件收进一个 <details> 组（默认收起），
 // 每步以「动作标签（正在做什么）+ 细节摘录 + 时长 + 完成/失败」呈现，参考运行命令/思考/完成形态
@@ -216,6 +224,7 @@ function addToolItem(payload, target = timeline) {
   toolGroup.lastLabel = label;
   const running = state.streaming ? ' · 进行中' : '';
   toolGroup.details.querySelector('summary').textContent = `🛠 过程（${toolGroup.count} 步）· 最近：${toolGroup.lastLabel}${running}`;
+  updateEmptyState();
   scrollBottom();
 }
 
@@ -250,6 +259,7 @@ function addBubble(kind, payload, target = timeline) {
   }
   div.appendChild(body);
   target.appendChild(div);
+  updateEmptyState();
   scrollBottom();
   return div;
 }
@@ -259,6 +269,7 @@ function addCard(cls, title, bodyNode) {
   card.appendChild(el('div', 'card-head', title));
   card.appendChild(bodyNode);
   timeline.appendChild(card);
+  updateEmptyState();
   scrollBottom();
   return card;
 }
@@ -427,6 +438,7 @@ async function openChat(chatId) {
   $('#timeline').textContent = '';
   const { json } = await api(`/api/chat/sessions/${chatId}/messages?limit=50`);
   renderHistory(json);
+  updateEmptyState();
   $('#load-earlier').classList.toggle('hidden', !json.hasMore);
 }
 

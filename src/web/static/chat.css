@@ -133,6 +133,25 @@ body {
   animation: pulse 1.2s ease-in-out infinite;
 }
 #timeline { display: flex; flex-direction: column; gap: 12px; }
+/* 新会话空态：大 logo（约 1/5 视口高）+ 愿景 */
+#empty-state {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 32px 20px;
+}
+#empty-state .hero-logo {
+  height: 18vh;
+  min-height: 96px;
+  max-height: 180px;
+  border-radius: 28px;
+  box-shadow: var(--shadow);
+}
+#empty-state .hero-vision { color: var(--muted); font-size: 14.5px; text-align: center; }
+#empty-state .hero-hint { font-size: 12.5px; text-align: center; }
 
 /* 消息气泡 */
 .msg {

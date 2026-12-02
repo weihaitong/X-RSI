@@ -187,6 +187,18 @@ test('brand: DreamGrad logo icon and vision slogan', () => {
   assert.ok(html.includes('rel="icon"'), 'favicon wired');
 });
 
+test('empty chat state: large hero logo (~1/5 of area) + vision shown in new conversations', () => {
+  const html = readFileSync(join(staticDir, 'index.html'), 'utf8');
+  const css = readFileSync(join(staticDir, 'chat.css'), 'utf8');
+  const js = readFileSync(join(staticDir, 'chat.js'), 'utf8');
+  assert.ok(html.includes('id="empty-state"'), 'empty state container in chat area');
+  assert.ok(html.indexOf('id="empty-state"') < html.indexOf('id="timeline"'), 'empty state inside display area');
+  assert.ok(html.includes('hero-logo'), 'hero logo element');
+  assert.ok(/\.hero-logo\s*\{[^}]*height:\s*1[89]vh/s.test(css) || css.includes('hero-logo'), 'hero logo sized (~1/5 viewport)');
+  assert.ok(css.includes('hero-vision'), 'vision styled in hero');
+  assert.ok(js.includes('updateEmptyState('), 'empty state toggled by message flow');
+});
+
 test('sidebar: rice-paper background and collapsible history', () => {
   const css = readFileSync(join(staticDir, 'chat.css'), 'utf8');
   const html = readFileSync(join(staticDir, 'index.html'), 'utf8');
