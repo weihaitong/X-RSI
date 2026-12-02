@@ -27,6 +27,8 @@ export type LaunchWebResult = {
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
 
+export const DEFAULT_WEB_PORT = 8376;
+
 export async function launchWeb(opts: LaunchWebOpts): Promise<LaunchWebResult> {
   const host = opts.host ?? '127.0.0.1';
   const stateRoot = opts.stateRoot ?? resolveStateRoot();
@@ -38,7 +40,7 @@ export async function launchWeb(opts: LaunchWebOpts): Promise<LaunchWebResult> {
   const secrets: BootSecrets = configured ? { ...boot, token: configured } : boot;
 
   const hub = createPiHub({ stateRoot, user: 'admin', bindings: defaultPiHubBindings() });
-  const srv = await createWebServer({ stateRoot, secrets, host, port: opts.port ?? 8899, deps: { hub } });
+  const srv = await createWebServer({ stateRoot, secrets, host, port: opts.port ?? DEFAULT_WEB_PORT, deps: { hub } });
   await reattachJobs(stateRoot);
 
   const addr = srv.server.address();

@@ -57,6 +57,14 @@ test('non-loopback without token → exit 2 with reason', () => {
   assert.ok(r.stderr.includes('token'), 'reason mentions token');
 });
 
+test('default port is 8376 when --port omitted', async () => {
+  const w = spawnWeb(['--token', 't-default', '--state-root', tmpStateRoot()]);
+  await w.wait();
+  assert.ok(w.log.stdout.includes('web console: http://127.0.0.1:8376'), w.log.stderr);
+  w.child.kill('SIGTERM');
+  await new Promise((r) => w.child.on('exit', r));
+});
+
 test('configured token: server starts and login accepts it', async () => {
   const root = tmpStateRoot();
   const w = spawnWeb(['--port', '0', '--token', 'secret-t1', '--state-root', root]);

@@ -34,7 +34,7 @@ Commands:
   ersi resume <run-id>     断点/跨夜续跑
   ersi report <run-id>     SUMMARY.md + pareto.html（单文件离线）
   ersi doctor              自检：llm-rsi 路径 / pi / 凭据就位 / 档案可载入（不回显凭据值）
-  ersi web [--host 127.0.0.1] [--port 8899] [--token <t>] [--state-root <dir>]
+  ersi web [--host 127.0.0.1] [--port 8376] [--token <t>] [--state-root <dir>]
       chat 式 Web 操作台（提计划/改草稿/批准/执行/报告）；非 loopback 绑定必须配置 token
 
 Exit codes: 0 ok（含 window paused）/ 1 run failure / 2 invalid input / 3 gate refused
