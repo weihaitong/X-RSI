@@ -1,7 +1,7 @@
 // HTTP 服务集成：auth/gate/ops/artifacts/SSE 全链路（fake hub + fake spawn + 真实 http）。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, writeFileSync, readFileSync, existsSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, writeFileSync, readFileSync, existsSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { newBootSecrets } from '../src/web/auth.ts';
@@ -36,6 +36,7 @@ function fakeHub() {
 
 function setupRunDir(runId, { md } = {}) {
   const runDir = join(fakeLlm, 'experiments', runId);
+  rmSync(runDir, { recursive: true, force: true }); // fixtures 跨运行残留 → 先清
   mkdirSync(runDir, { recursive: true });
   const candidate = { id: 'c1', delta: '--max-num-seqs=224', kind: 'single', pod: 'prefill', engramClass: false, expected: 'x', rationale: 't' };
   writeFileSync(join(runDir, 'workload.json'), '{}');
