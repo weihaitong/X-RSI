@@ -17,7 +17,7 @@ import { schedule } from './scheduler.ts';
 
 const repoRoot = resolve(dirname(import.meta.dirname));
 export const PREFILL_SUM_GAUGE = 'vllm:request_prefill_time_seconds_sum';
-export const UNCACHED = 'vllm:iteration_tokens_total';
+export const UNCACHED = 'vllm:iteration_tokens_total_sum';
 
 export type LoopDeps = {
   run: typeof runCli;
@@ -62,6 +62,16 @@ export function derivePrefillMsPer1k(promStart: string, promEnd: string): number
 function timeToMin(t: string): number {
   const [h, m] = t.split(':').map(Number);
   return h * 60 + m;
+}
+
+/** 返回窗口内剩余分钟；不在窗口内返回 null。支持跨零点（end < start）。 */
+export function windowRemainingMinutes(start: string, end: string, current: number): number | null {
+  const startMin = timeToMin(start);
+  const endMin = timeToMin(end);
+  const overnight = startMin > endMin;
+  const open = overnight ? current >= startMin || current < endMin : current >= startMin && current < endMin;
+  if (!open) return null;
+  return overnight ? (current >= startMin ? 1440 - current + endMin : endMin - current) : endMin - current;
 }
 
 function buildArm(
@@ -124,6 +134,13 @@ export async function runLoop(opts: {
     if (r.exitCode !== 0) throw new LoopError(`wbterm ${args[0]} failed (exit ${r.exitCode})`);
     return r;
   };
+  /** 坑 #1：多行脚本绝不直贴 wbterm；base64 单行写入 /tmp 再 bash。 */
+  const execRemoteScript = async (script: string, tag: string): Promise<CliResult> => {
+    const safeTag = tag.replace(/[^A-Za-z0-9._-]/g, '_');
+    const remotePath = `/tmp/ersi-${safeTag}.sh`;
+    const b64 = Buffer.from(script, 'utf8').toString('base64');
+    return wcall(['exec', `echo '${b64}' | base64 -d > ${remotePath} && bash ${remotePath}`]);
+  };
   const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
   const exists = async (p: string) => {
     try {
@@ -174,12 +191,10 @@ export async function runLoop(opts: {
 
   const nowMin = () => timeToMin(`${String(deps.now().getHours()).padStart(2, '0')}:${String(deps.now().getMinutes()).padStart(2, '0')}`);
 
-  /** 窗口检查：剩余分钟不足以完成所需步骤 → 安全暂停（返回 true）。 */
+  /** 窗口检查：支持跨零点（如 21:00–04:00）；剩余分钟不足以完成所需步骤 → 安全暂停（返回 true）。 */
   const pauseIfNoWindow = async (minutesNeeded: number): Promise<boolean> => {
-    const startMin = timeToMin(plan.window.start);
-    const endMin = timeToMin(plan.window.end);
-    const current = nowMin();
-    if (current < startMin || current + minutesNeeded > endMin) {
+    const remaining = windowRemainingMinutes(plan.window.start, plan.window.end, nowMin());
+    if (remaining === null || remaining < minutesNeeded) {
       state.phase = 'paused';
       state.paused = { reason: 'window' };
       await saveState(opts.runDir, state);
@@ -217,7 +232,7 @@ export async function runLoop(opts: {
         throw new LoopError(`restore backup sha256 mismatch: ${actual.slice(0, 12)}… != ${expected.slice(0, 12)}…`);
       }
     }
-    await wcall(['exec', beforeScript]);
+    await execRemoteScript(beforeScript, `restore-${plan.runId}-r${state.round}`);
     const health = await call(['health', '--source', plan.metricsSource]);
     if (health.exitCode !== 0) throw new LoopError('health check failed after restore');
   };
@@ -226,7 +241,11 @@ export async function runLoop(opts: {
     while (state.queue.length > 0 && state.round <= plan.maxRounds) {
       // 每轮开始重跑 filter（I5：digest/yaml/workload/候选复验，零远端动作）
       await verifyFilter();
-      const roundBudgetMin = 2 * plan.benchMinutes + plan.applyMinutes + 10;
+      const roundDirForBudget = join(opts.runDir, 'rounds', String(state.round));
+      const baselineAlreadyDone = await exists(join(roundDirForBudget, 'baseline.bench.json'));
+      const roundBudgetMin = baselineAlreadyDone
+        ? plan.benchMinutes + plan.applyMinutes + 10
+        : 2 * plan.benchMinutes + plan.applyMinutes + 10;
       if (await pauseIfNoWindow(roundBudgetMin)) return;
 
       const candidateId = state.queue[0];
@@ -264,22 +283,51 @@ export async function runLoop(opts: {
         // 起始帧（与发压同窗，SOP 要求起止帧差）
         const startMetrics = await call(['metrics', '--json', '--source', plan.metricsSource]);
         await writeFile(join(roundDir, `${arm}.start.metrics.json`), startMetrics.stdout);
-        if (side === 'prefill') {
-          const r = await wcall([
-            'exec',
-            `curl -s http://127.0.0.1:8000/metrics | grep -E '^vllm:(request_prefill_time_seconds_sum|iteration_tokens_total)' || true`,
-          ]);
-          await writeFile(join(roundDir, `${arm}.start.raw.prom`), r.stdout);
-        }
+        const captureProm = async (frame: 'start' | 'end') => {
+          const remoteProm = `/tmp/ersi-${armRunId}-${frame}.prom`;
+          await wcall(['exec', `curl -s -o ${remoteProm} http://127.0.0.1:8000/metrics`]);
+          await wcall(['files', 'download', remoteProm, join(roundDir, `${arm}.${frame}.raw.prom`)]);
+        };
+        if (side === 'prefill') await captureProm('start');
 
-        await wcall(['exec', remoteScript]);
-        const deadline = Date.now() + (plan.benchMinutes + 5) * 60_000;
+        await execRemoteScript(remoteScript, armRunId);
+        const deadline = Date.now() + (plan.benchMinutes + 60) * 60_000;
+        // 完成判定走 native files list/stat（不碰 wbterm exec）：回放器增量写 jsonl，
+        // 文件 size 连续 12 次（约 2 分钟）不变且 >1MB 才认为写完。
+        const resultsDir = `${remoteDir}/evaluation/models_results`;
         let remoteResult = '';
+        let lastSize = -1;
+        let stable = 0;
         for (;;) {
-          const poll = await wcall(['exec', `ls -t ${remoteDir}/evaluation/models_results/*.jsonl 2>/dev/null | head -1 || true`]);
-          remoteResult = poll.stdout.trim().split('\n').pop() ?? '';
-          if (remoteResult) break;
-          if (Date.now() > deadline) throw new LoopError('bench result did not appear before deadline');
+          let file = '';
+          let size = 0;
+          try {
+            const list = await wcall(['files', 'list', resultsDir, '--json']);
+            const parsed = JSON.parse(list.stdout);
+            const files = (parsed.files ?? []).filter((f: any) => String(f.name ?? '').endsWith('.jsonl'));
+            files.sort((a: any, b: any) => (b.modifyMillis ?? 0) - (a.modifyMillis ?? 0));
+            if (files[0]) {
+              file = files[0].path ?? `${resultsDir}/${files[0].name}`;
+              size = Number(files[0].size ?? 0);
+            }
+          } catch {
+            // 文件还没出现 / list 瞬时失败：继续等
+          }
+          if (file && size > 1_000_000) {
+            if (size === lastSize) stable += 1;
+            else {
+              stable = 0;
+              lastSize = size;
+            }
+            if (stable >= 12) {
+              remoteResult = file;
+              break;
+            }
+          } else {
+            stable = 0;
+            lastSize = -1;
+          }
+          if (Date.now() > deadline) throw new LoopError('bench result did not stabilize before deadline');
           await sleep(deps.sleepMs!);
         }
         const localResult = join(armDir, 'remote-result.jsonl');
@@ -290,13 +338,7 @@ export async function runLoop(opts: {
         // 结束帧
         const endMetrics = await call(['metrics', '--json', '--source', plan.metricsSource]);
         await writeFile(join(roundDir, `${arm}.end.metrics.json`), endMetrics.stdout);
-        if (side === 'prefill') {
-          const r = await wcall([
-            'exec',
-            `curl -s http://127.0.0.1:8000/metrics | grep -E '^vllm:(request_prefill_time_seconds_sum|iteration_tokens_total)' || true`,
-          ]);
-          await writeFile(join(roundDir, `${arm}.end.raw.prom`), r.stdout);
-        }
+        if (side === 'prefill') await captureProm('end');
         return JSON.parse(await readFile(join(armDir, `${armRunId}.bench.json`), 'utf8'));
       };
 

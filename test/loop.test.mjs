@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { mkdtempSync, readFileSync, writeFileSync, existsSync, mkdirSync } from 'node:fs';
 import { tmpdir, homedir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { runLoop } from '../src/loop.ts';
+import { runLoop, windowRemainingMinutes } from '../src/loop.ts';
 import { approvePlan, buildPlan } from '../src/plan.ts';
 import { loadState } from '../src/state.ts';
 import { sha256File } from '../src/config.ts';
@@ -15,7 +15,7 @@ const yamlPath = join(fakeRoot, 'config/targets/dsv41flash.yaml');
 
 const benchOk = { success_rate: 1, success: { ok: 7500, total: 7500 }, error_breakdown: null, tpot_ms: { p50: 25 }, ttft_ms: { p50: 2380 }, sample_count: 7500 };
 const metricsFrame = { missingFamilies: [], cache: { kvUsagePct: 20 }, counters: { preemptions: 0 }, kvTransfer: { failedTransfers: 0 } };
-const promFrame = (sum, iter) => `vllm:request_prefill_time_seconds_sum ${sum}\nvllm:iteration_tokens_total ${iter}\n`;
+const promFrame = (sum, iter) => `vllm:request_prefill_time_seconds_sum ${sum}\nvllm:iteration_tokens_total_sum ${iter}\n`;
 const planOut = JSON.stringify({ runId: 'arm', remoteScript: 'nohup python3 ./emul.py -m dsv41flash -s 1.0 > smoke.log 2>&1 &', manifest: { client: { remoteDir: '/ignored' } }, preflight: { ok: true } });
 
 function cand(over = {}) {
@@ -32,9 +32,9 @@ function scripted() {
       return this;
     },
     async run(opts) {
-      const e = entries.find((x) => !x.used && x.when(opts.bin, opts.args));
+      const e = entries.find((x) => (x.reuse || !x.used) && x.when(opts.bin, opts.args));
       if (!e) throw new Error(`unexpected call: ${opts.bin} ${opts.args.join(' ')}`);
-      e.used = true;
+      if (!e.reuse) e.used = true;
       calls.push(`${opts.bin} ${opts.args.join(' ')}`);
       if (e.action) await e.action(opts);
       const stdout = typeof e.stdout === 'function' ? e.stdout(opts) : (e.stdout ?? '');
@@ -43,6 +43,16 @@ function scripted() {
     },
     calls,
   };
+}
+
+
+/** Decode the base64 payload from `wbterm exec "echo '<b64>' | base64 -d ..."`. */
+function execScriptText(cmd) {
+  const m = /echo '([^']+)' \| base64 -d/.exec(cmd);
+  return m ? Buffer.from(m[1], 'base64').toString('utf8') : '';
+}
+function calledScript(s, needle) {
+  return s.calls.some((c) => execScriptText(c).includes(needle));
 }
 
 const fakePi = async () => ({ ok: true, output: { narrative: 'deterministic' }, sessionId: 's', logPath: '/tmp/x.log' });
@@ -111,13 +121,16 @@ function benchArm(s, endSum, iterTokens = 100, endMissing = false) {
     },
   });
   s.on((b, a) => b === 'llmrsi' && a[0] === 'metrics', { stdout: JSON.stringify(metricsFrame) });
-  s.on((b, a) => b === 'wbterm' && a[0] === 'exec' && a[1].includes('request_prefill_time_seconds_sum'), {
-    stdout: promFrame(0, 0), // 起始帧
+  s.on((b, a) => b === 'wbterm' && a[0] === 'exec' && a[1].includes('curl -s -o /tmp/ersi-') && a[1].includes('.prom'), { stdout: 'ok' });
+  s.on((b, a) => b === 'wbterm' && a[0] === 'exec' && execScriptText(a[1]).includes('emul.py'), { stdout: 'started pid 42' });
+  s.on((b, a) => b === 'wbterm' && a[0] === 'exec' && a[1].includes('[e]mul.py'), { stdout: 'DONE\n' });
+  s.on((b, a) => b === 'wbterm' && a[0] === 'files' && a[1] === 'list', {
+    reuse: true,
+    stdout: JSON.stringify({ files: [{ name: '20_PaNormalSet_x.jsonl', path: '/tmp/ersi-arm/evaluation/models_results/20_PaNormalSet_x.jsonl', size: 2_000_000, modifyMillis: 1 }] }),
   });
-  s.on((b, a) => b === 'wbterm' && a[0] === 'exec' && a[1].includes('emul.py'), { stdout: 'started pid 42' });
-  s.on((b, a) => b === 'wbterm' && a[0] === 'exec' && a[1].includes('evaluation/models_results'), {
-    stdout: '/tmp/ersi-arm/evaluation/models_results/20_PaNormalSet_x.jsonl\n',
-  });
+  const promFile = (b, a) => b === 'wbterm' && a[0] === 'files' && String(a[2]).endsWith('.prom');
+  s.on(promFile, { action: (o) => writeFileSync(o.args[3], promFrame(0, 0)) });
+  s.on(promFile, { action: (o) => writeFileSync(o.args[3], endMissing ? '' : promFrame(endSum, iterTokens)) });
   s.on((b, a) => b === 'wbterm' && a[0] === 'files', { stdout: 'ok' });
   s.on((b, a) => b === 'llmrsi' && a[0] === 'bench' && a[1] === 'record', {
     stdout: '{}',
@@ -130,9 +143,7 @@ function benchArm(s, endSum, iterTokens = 100, endMissing = false) {
     },
   });
   s.on((b, a) => b === 'llmrsi' && a[0] === 'metrics', { stdout: JSON.stringify(metricsFrame) });
-  s.on((b, a) => b === 'wbterm' && a[0] === 'exec' && a[1].includes('request_prefill_time_seconds_sum'), {
-    stdout: endMissing ? '' : promFrame(endSum, iterTokens), // 结束帧
-  });
+  s.on((b, a) => b === 'wbterm' && a[0] === 'exec' && a[1].includes('curl -s -o /tmp/ersi-') && a[1].includes('.prom'), { stdout: 'ok' });
 }
 
 function applySequence(s, applyStatus = 'APPLIED') {
@@ -162,7 +173,7 @@ test('R3a accept path: verdict STRONG_ACCEPT, baseline restored (v1 收敛语义
   benchArm(s, 25.965);
   benchArm(s, 21.321);
   applySequence(s);
-  s.on((b, a) => b === 'wbterm' && a[0] === 'exec' && a[1].includes('restore-baseline'), { stdout: 'ok' });
+  s.on((b, a) => b === 'wbterm' && a[0] === 'exec' && execScriptText(a[1]).includes('restore-baseline'), { stdout: 'ok' });
   s.on((b, a) => b === 'llmrsi' && a[0] === 'health', { stdout: 'ok' });
 
   await runLoopSafe({ runDir, plan, auto: true, llmRsiPath: fakeRoot, s });
@@ -172,9 +183,9 @@ test('R3a accept path: verdict STRONG_ACCEPT, baseline restored (v1 收敛语义
   assert.equal(state.rounds[0].verdict, 'STRONG_ACCEPT');
   assert.equal(state.rounds[0].restored, true, 'v1: every round restores frozen baseline');
   assert.ok(s.approvalAtPlan, 'llm-rsi approval materialized before gate');
-  const execCall = s.calls.find((c) => c.startsWith('wbterm exec') && c.includes('emul.py'));
-  assert.ok(execCall && execCall.includes('--multiplier 1.55 --agent'), 'emulator extra args injected into rendered script');
-  assert.ok(s.calls.some((c) => c.includes('restore-baseline')));
+  const execCall = s.calls.find((c) => c.startsWith('wbterm exec') && execScriptText(c).includes('emul.py'));
+  assert.ok(execCall && execScriptText(execCall).includes('--multiplier 1.55 --agent'), 'emulator extra args injected into rendered script');
+  assert.ok(calledScript(s, 'restore-baseline'));
   assert.ok(s.calls.filter((c) => c.startsWith('llmrsi metrics')).every((c) => c.includes('--source terminal')), 'metrics via terminal source');
   assert.ok(s.calls.some((c) => c.startsWith('llmrsi health') && c.includes('--source terminal')), 'health via terminal source');
 });
@@ -185,7 +196,7 @@ test('R1 rollback path: judge ROLLBACK → restore from rollback backup + health
   benchArm(s, 25.965);
   benchArm(s, 34.51);
   applySequence(s);
-  s.on((b, a) => b === 'wbterm' && a[0] === 'exec' && a[1].includes('restore-baseline'), { stdout: 'ok' });
+  s.on((b, a) => b === 'wbterm' && a[0] === 'exec' && execScriptText(a[1]).includes('restore-baseline'), { stdout: 'ok' });
   s.on((b, a) => b === 'llmrsi' && a[0] === 'health', { stdout: 'ok' });
 
   await runLoopSafe({ runDir, plan, auto: true, llmRsiPath: fakeRoot, s });
@@ -211,7 +222,7 @@ test('restore backup sha256 mismatch → failed before restart', async () => {
   });
 
   await runLoopSafe({ runDir, plan, auto: true, llmRsiPath: fakeRoot, s, rejects: true });
-  assert.ok(!s.calls.some((c) => c.includes('restore-baseline')), 'mismatched backup never executed');
+  assert.ok(!calledScript(s, 'restore-baseline'), 'mismatched backup never executed');
 });
 
 test('apply ROLLED-BACK → verdict ROLLBACK, bench skipped, no restore', async () => {
@@ -262,6 +273,15 @@ test('bench preflight FAIL (exit 3 + JSON) → arm fails, no loadgen', async () 
   assert.ok(!s.calls.some((c) => c.includes('gate')), 'loadgen gate never consulted after preflight fail');
 });
 
+test('window: 21:00–04:00 spans midnight', () => {
+  assert.equal(windowRemainingMinutes('21:00', '04:00', 20 * 60 + 59), null);
+  assert.equal(windowRemainingMinutes('21:00', '04:00', 21 * 60), 7 * 60);
+  assert.equal(windowRemainingMinutes('21:00', '04:00', 0), 4 * 60);
+  assert.equal(windowRemainingMinutes('21:00', '04:00', 3 * 60 + 30), 30);
+  assert.equal(windowRemainingMinutes('21:00', '04:00', 4 * 60), null);
+  assert.equal(windowRemainingMinutes('21:00', '24:00', 23 * 60), 60);
+});
+
 test('window: 20:30 → exit before any remote, state paused(window)', async () => {
   const { runDir, plan } = await setupPlan();
   const s = scripted();
@@ -296,7 +316,7 @@ test('resume at candidate: idempotent artifacts skipped', async () => {
 
   const s = scripted();
   benchArm(s, 21.321);
-  s.on((b, a) => b === 'wbterm' && a[0] === 'exec' && a[1].includes('restore-baseline'), { stdout: 'ok' });
+  s.on((b, a) => b === 'wbterm' && a[0] === 'exec' && execScriptText(a[1]).includes('restore-baseline'), { stdout: 'ok' });
   s.on((b, a) => b === 'llmrsi' && a[0] === 'health', { stdout: 'ok' });
 
   await runLoopSafe({ runDir, plan, auto: true, llmRsiPath: fakeRoot, s });
@@ -319,7 +339,7 @@ test('resume at converge: verdict reloaded from judge.json, not lost', async () 
   writeFileSync(join(runDir, 'state.json'), JSON.stringify(state));
 
   const s = scripted();
-  s.on((b, a) => b === 'wbterm' && a[0] === 'exec' && a[1].includes('restore-baseline'), { stdout: 'ok' });
+  s.on((b, a) => b === 'wbterm' && a[0] === 'exec' && execScriptText(a[1]).includes('restore-baseline'), { stdout: 'ok' });
   s.on((b, a) => b === 'llmrsi' && a[0] === 'health', { stdout: 'ok' });
 
   await runLoopSafe({ runDir, plan, auto: true, llmRsiPath: fakeRoot, s });
@@ -337,13 +357,13 @@ test('judge unavailable (missing frames) → restore first, then failed', async 
   // 候选臂结束帧缺失（curl 输出空）→ 派生量 undefined → JudgeUnavailableError
   benchArm(s, 21.321, 100, true);
   applySequence(s);
-  s.on((b, a) => b === 'wbterm' && a[0] === 'exec' && a[1].includes('restore-baseline'), { stdout: 'ok' });
+  s.on((b, a) => b === 'wbterm' && a[0] === 'exec' && execScriptText(a[1]).includes('restore-baseline'), { stdout: 'ok' });
   s.on((b, a) => b === 'llmrsi' && a[0] === 'health', { stdout: 'ok' });
 
   await runLoopSafe({ runDir, plan, auto: true, llmRsiPath: fakeRoot, s, rejects: true });
   const state = await loadState(runDir);
   assert.equal(state.phase, 'failed');
-  assert.ok(s.calls.some((c) => c.includes('restore-baseline')), 'baseline restored before failing');
+  assert.ok(calledScript(s, 'restore-baseline'), 'baseline restored before failing');
 });
 
 test('per-arm manifest copy: unique runId per arm, record uses arm manifest', async () => {
@@ -352,7 +372,7 @@ test('per-arm manifest copy: unique runId per arm, record uses arm manifest', as
   benchArm(s, 25.965);
   benchArm(s, 21.321);
   applySequence(s);
-  s.on((b, a) => b === 'wbterm' && a[0] === 'exec' && a[1].includes('restore-baseline'), { stdout: 'ok' });
+  s.on((b, a) => b === 'wbterm' && a[0] === 'exec' && execScriptText(a[1]).includes('restore-baseline'), { stdout: 'ok' });
   s.on((b, a) => b === 'llmrsi' && a[0] === 'health', { stdout: 'ok' });
 
   await runLoopSafe({ runDir, plan, auto: true, llmRsiPath: fakeRoot, s });
@@ -375,7 +395,7 @@ test('bundle candidate: apply delta normalized to bundle: prefix', async () => {
   benchArm(s, 25.965);
   benchArm(s, 21.321);
   applySequence(s);
-  s.on((b, a) => b === 'wbterm' && a[0] === 'exec' && a[1].includes('restore-baseline'), { stdout: 'ok' });
+  s.on((b, a) => b === 'wbterm' && a[0] === 'exec' && execScriptText(a[1]).includes('restore-baseline'), { stdout: 'ok' });
   s.on((b, a) => b === 'llmrsi' && a[0] === 'health', { stdout: 'ok' });
 
   await runLoopSafe({ runDir, plan, auto: true, llmRsiPath: fakeRoot, s });
@@ -393,13 +413,13 @@ test('two candidates: round1 ACCEPT restores, round2 ROLLBACK restores', async (
   benchArm(s, 25.965);
   benchArm(s, 21.321);
   applySequence(s);
-  s.on((b, a) => b === 'wbterm' && a[0] === 'exec' && a[1].includes('restore-baseline'), { stdout: 'ok' });
+  s.on((b, a) => b === 'wbterm' && a[0] === 'exec' && execScriptText(a[1]).includes('restore-baseline'), { stdout: 'ok' });
   s.on((b, a) => b === 'llmrsi' && a[0] === 'health', { stdout: 'ok' });
   // 轮 2：ROLLBACK（+32.9%）
   benchArm(s, 25.965);
   benchArm(s, 34.51);
   applySequence(s);
-  s.on((b, a) => b === 'wbterm' && a[0] === 'exec' && a[1].includes('restore-baseline'), { stdout: 'ok' });
+  s.on((b, a) => b === 'wbterm' && a[0] === 'exec' && execScriptText(a[1]).includes('restore-baseline'), { stdout: 'ok' });
   s.on((b, a) => b === 'llmrsi' && a[0] === 'health', { stdout: 'ok' });
 
   await runLoopSafe({ runDir, plan, auto: true, llmRsiPath: fakeRoot, s });
@@ -410,7 +430,7 @@ test('two candidates: round1 ACCEPT restores, round2 ROLLBACK restores', async (
   assert.equal(state.rounds[0].restored, true);
   assert.equal(state.rounds[1].verdict, 'ROLLBACK');
   assert.equal(state.rounds[1].restored, true);
-  assert.equal(s.calls.filter((c) => c.includes('restore-baseline')).length, 2, 'each round restores baseline');
+  assert.equal(s.calls.filter((c) => execScriptText(c).includes('restore-baseline')).length, 2, 'each round restores baseline');
 });
 
 test('per-round mode: approval file present → apply proceeds', async () => {
@@ -423,7 +443,7 @@ test('per-round mode: approval file present → apply proceeds', async () => {
   benchArm(s, 25.965);
   benchArm(s, 21.321);
   applySequence(s);
-  s.on((b, a) => b === 'wbterm' && a[0] === 'exec' && a[1].includes('restore-baseline'), { stdout: 'ok' });
+  s.on((b, a) => b === 'wbterm' && a[0] === 'exec' && execScriptText(a[1]).includes('restore-baseline'), { stdout: 'ok' });
   s.on((b, a) => b === 'llmrsi' && a[0] === 'health', { stdout: 'ok' });
 
   await runLoopSafe({ runDir, plan, auto: false, llmRsiPath: fakeRoot, s, onHome: humanApproval });
