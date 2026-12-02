@@ -168,28 +168,28 @@ let anyToolStarted = false; // 本轮是否已有工具开始（结束后的文�
 let turnStartedAt = 0;
 let turnDone = false;
 
-// 工具名 → {动作标签, 图标}
+// 工具名 → 动作标签；图标只保留两个：运行命令 ⌨（bash）、思考 💭（思考条目）
 const TOOL_META = {
   bash: { label: '运行命令', icon: '⌨' },
-  read: { label: '阅读文件', icon: '📄' },
-  edit: { label: '编辑文件', icon: '✏️' },
-  write: { label: '写入文件', icon: '✏️' },
-  grep: { label: '查找内容', icon: '🔍' },
-  find: { label: '查找文件', icon: '🔍' },
-  ls: { label: '浏览目录', icon: '📂' },
-  ersi_wbterm: { label: '远端命令', icon: '🛰' },
-  ersi_workspace_browser: { label: '工作区浏览器', icon: '🌐' },
-  ersi_wbterm_auth: { label: '凭证同步', icon: '🔐' },
-  ersi_plan: { label: '生成优化计划', icon: '✍️' },
-  ersi_show_draft: { label: '查看草稿', icon: '📋' },
-  ersi_draft_remove: { label: '修改草稿', icon: '📋' },
-  ersi_draft_add: { label: '修改草稿', icon: '📋' },
-  ersi_status: { label: '查询状态', icon: '🔎' },
-  ersi_report: { label: '生成报告', icon: '📊' },
+  read: { label: '阅读文件' },
+  edit: { label: '编辑文件' },
+  write: { label: '写入文件' },
+  grep: { label: '查找内容' },
+  find: { label: '查找文件' },
+  ls: { label: '浏览目录' },
+  ersi_wbterm: { label: '远端命令' },
+  ersi_workspace_browser: { label: '工作区浏览器' },
+  ersi_wbterm_auth: { label: '凭证同步' },
+  ersi_plan: { label: '生成优化计划' },
+  ersi_show_draft: { label: '查看草稿' },
+  ersi_draft_remove: { label: '修改草稿' },
+  ersi_draft_add: { label: '修改草稿' },
+  ersi_status: { label: '查询状态' },
+  ersi_report: { label: '生成报告' },
 };
 
 function metaFor(name) {
-  return TOOL_META[name ?? ''] ?? { label: name ?? '工具', icon: '⚙' };
+  return TOOL_META[name ?? ''] ?? { label: name ?? '工具' };
 }
 
 /** 命令 → 人话描述（模板分析；未识别则截断原命令）。 */
@@ -239,7 +239,7 @@ function createStep(name, payload) {
   const details = el('details', 'tool-step');
   const summary = el('summary');
   const head = el('span', 'step-head');
-  head.appendChild(el('span', 'step-icon', meta.icon));
+  if (meta.icon) head.appendChild(el('span', 'step-icon', meta.icon));
   head.appendChild(el('span', 'step-label', meta.label));
   const desc = stepDescription(payload, name);
   if (desc) head.appendChild(el('span', 'step-desc', desc));

@@ -213,7 +213,8 @@ test('reference-style process display: 执行了命令 header, 已完成 footer,
   assert.ok(js.includes('列出'), 'ls → 列出 template');
   assert.ok(js.includes('💭'), 'thinking icon');
   assert.ok(js.includes('⌨'), 'run-command icon');
-  assert.ok(js.includes('🛰'), 'remote-command icon');
+  // 只保留思考与运行命令两个图标
+  assert.ok(!js.includes('🛰') && !js.includes('📄') && !js.includes('🌐') && !js.includes('🔐'), 'no other step icons');
   assert.ok(js.includes('addThinkingEntry('), 'thinking as independent entries');
 });
 
