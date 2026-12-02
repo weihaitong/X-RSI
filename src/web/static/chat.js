@@ -392,6 +392,19 @@ function addBubble(kind, payload, target = timeline) {
     if (payload.error) {
       body.innerHTML = md(`**⚠ ${payload.error}**`);
       div.classList.add('alert');
+      // 模型空轮/服务异常：附「重试」按钮，原样重发上一条消息
+      if (payload.retryable && target === timeline) {
+        const actions = el('div', 'card-actions');
+        const btn = el('button', 'secondary', '重试');
+        btn.addEventListener('click', () => {
+          if (state.lastUserText) {
+            $('#input').value = state.lastUserText;
+            void send();
+          }
+        });
+        actions.appendChild(btn);
+        div.appendChild(actions);
+      }
     } else {
       body.innerHTML = md(payload.note ?? '');
       div.classList.add('note');
@@ -524,6 +537,7 @@ async function send() {
   }
   setStreaming(true);
   $('#input').value = '';
+  state.lastUserText = text; // 供「重试」按钮原样重发
   resetToolGroup(); // 新用户消息 → 新工具组
   addBubble('user', { text });
   showThinkingInline(); // 思考提示紧跟用户输入下方

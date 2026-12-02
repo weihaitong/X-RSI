@@ -227,6 +227,13 @@ test('collapse glyphs: plain chevron > rotating to v, all collapsibles default-c
   assert.ok(js.includes('tool-think') && js.includes('tool-step'), 'thinking + command steps are details (collapsed by default)');
 });
 
+test('model-error visibility: retry button attached to retryable system errors, last message kept', () => {
+  const js = readFileSync(join(staticDir, 'chat.js'), 'utf8');
+  assert.ok(js.includes('retryable'), 'retryable flag handled');
+  assert.ok(js.includes('重试'), 'retry button rendered');
+  assert.ok(js.includes('lastUserText'), 'last user message stored for resend');
+});
+
 test('no hidden overflow: always-visible scrollbars, wide tables scroll horizontally, step details uncapped', () => {
   const css = readFileSync(join(staticDir, 'chat.css'), 'utf8');
   assert.ok(css.includes('::-webkit-scrollbar'), 'visible scrollbar styling');

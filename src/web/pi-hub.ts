@@ -68,6 +68,8 @@ type ChatState = {
   done: boolean;
   /** 串行化落盘（保证调用序 = 文件序 = seq 序） */
   enqueueChain: Promise<void>;
+  /** 本轮统计：文本量/工具数/错误次数（settle 时空轮检测用） */
+  turn: { text: number; tools: number; errors: number };
 };
 
 export type PiHub = {
@@ -131,7 +133,7 @@ export function createPiHub(opts: { stateRoot: string; user: string; bindings: P
   function chatState(chatId: string): ChatState {
     let st = chats.get(chatId);
     if (!st) {
-      st = { session: null, buffer: [], waiters: [], done: false, enqueueChain: Promise.resolve() };
+      st = { session: null, buffer: [], waiters: [], done: false, enqueueChain: Promise.resolve(), turn: { text: 0, tools: 0, errors: 0 } };
       chats.set(chatId, st);
     }
     return st;
@@ -170,8 +172,32 @@ export function createPiHub(opts: { stateRoot: string; user: string; bindings: P
       });
       const toolNames = new Map<string, string>();
       session.subscribe((event) => {
-        const raw = event as { type?: string; toolName?: string; toolCallId?: string };
+        const raw = event as {
+          type?: string;
+          toolName?: string;
+          toolCallId?: string;
+          assistantMessageEvent?: { type?: string; delta?: string };
+          message?: { stopReason?: string };
+        };
         if (raw.type === 'tool_execution_start' && raw.toolName && raw.toolCallId) toolNames.set(raw.toolCallId, raw.toolName);
+        // 本轮统计：文本量 / 工具数 / 错误次数
+        if (raw.type === 'message_update' && raw.assistantMessageEvent?.type === 'text_delta') {
+          st.turn.text += raw.assistantMessageEvent.delta?.length ?? 0;
+        }
+        if (raw.type === 'tool_execution_start') st.turn.tools += 1;
+        if (raw.type === 'message_end' && raw.message?.stopReason === 'error') st.turn.errors += 1;
+        // 空轮检测：settle 时无任何文本与工具 → 模型服务异常/空回复，必须让用户可见
+        if (raw.type === 'agent_settled' && st.turn.text === 0 && st.turn.tools === 0) {
+          const reason = st.turn.errors > 0
+            ? `模型服务异常（${st.turn.errors} 次请求 stopReason=error，模型返回为空）`
+            : '模型返回为空（无文本无工具调用）';
+          enqueue(st, chatId, {
+            seq: 0,
+            kind: 'system',
+            payload: { error: `模型本轮未产生任何输出：${reason}。请稍后重试（下方「重试」按钮可原样重发）。`, retryable: true },
+            at: new Date().toISOString(),
+          }, false);
+        }
         const projected = project(event, toolNames);
         if (!projected) return;
         const isDone = projected.kind === 'assistant' && (projected.payload as { done?: boolean }).done === true;
@@ -187,6 +213,7 @@ export function createPiHub(opts: { stateRoot: string; user: string; bindings: P
     const session = await ensureChat(chatId);
     st.done = false;
     st.buffer.length = 0;
+    st.turn = { text: 0, tools: 0, errors: 0 };
     const userSeq = await appendChatEvent(stateRoot, chatId, user, { kind: 'user', payload: { text } });
     yield { seq: userSeq, kind: 'user', payload: { text }, at: new Date().toISOString() };
 
