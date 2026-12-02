@@ -95,3 +95,19 @@ llm-rsi `scripts/pd/current/` 后，再进入下一计划。
   **不需要 eas.json**；若改观测有对外路由的服务，档案改 `metricsSource: "auto"` 并补 eas.json。
 - 终端通道会失焦：llm-rsi 自带自动重连一次；反复断就 `wbterm auth sync` + 重开会话。
 - P6 验收清单与借鉴的计划口径见 [`acceptance-p6.md`](acceptance-p6.md)。
+
+## Web 操作台（ersi web）
+
+不开终端、用浏览器完成整条闭环（chat 式，聊天历史持久）：
+
+```bash
+ersi web                          # 本机 loopback，启动打印随机 boot token
+ersi web --host 0.0.0.0 --port 8899 --token <t>   # 远端（C）部署，强制 token
+```
+
+- 浏览器登录（token）后：聊天框说话完成 **提计划 → 改草稿 → 批准 → 执行 → 看报告**；
+  操作栏按钮（状态/草稿批准/执行/续跑/报告）驱动同一闭环，批准带内容绑定（草稿渲染后被改 → 拒绝并强制重新确认）。
+- 执行是异步 job（复用 CLI 路径，detached）：web 服务重启不影响夜间任务，进度经执行卡实时尾随。
+- 聊天大脑 = Pi（web 会话无写类工具、读工具限三根目录）；人工门 HMAC 签名，模型无法自行触发变更。
+- wbterm 操作前自动 pod 身份核对（铁律自动化），不符即阻断。
+- 状态根默认 `~/.local/state/ersi/`（`ERSI_STATE_ROOT` 或 `--state-root` 覆盖）；A→C 迁移见 [web-migration.md](web-migration.md)。

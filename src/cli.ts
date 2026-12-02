@@ -34,6 +34,8 @@ Commands:
   ersi resume <run-id>     断点/跨夜续跑
   ersi report <run-id>     SUMMARY.md + pareto.html（单文件离线）
   ersi doctor              自检：llm-rsi 路径 / pi / 凭据就位 / 档案可载入（不回显凭据值）
+  ersi web [--host 127.0.0.1] [--port 8899] [--token <t>] [--state-root <dir>]
+      chat 式 Web 操作台（提计划/改草稿/批准/执行/报告）；非 loopback 绑定必须配置 token
 
 Exit codes: 0 ok（含 window paused）/ 1 run failure / 2 invalid input / 3 gate refused
 `;
@@ -189,6 +191,31 @@ async function cmdReport(runId: string): Promise<number> {
   return 0;
 }
 
+async function cmdWeb(host: string | undefined, port: string | undefined, token: string | undefined, stateRoot: string | undefined): Promise<number> {
+  const { launchWeb } = await import('./web/launch.ts');
+  let res;
+  try {
+    res = await launchWeb({
+      host,
+      port: port === undefined ? undefined : Number(port),
+      token,
+      stateRoot,
+    });
+  } catch (e) {
+    fail(e instanceof Error ? e.message : String(e), 2);
+  }
+  process.stdout.write(`web console: ${res.url}\n`);
+  process.stdout.write(`boot token: ${res.bootToken}\n`);
+  process.stdout.write(`state root: ${res.stateRoot}\n`);
+  const shutdown = () => {
+    res.server.close(() => process.exit(0));
+  };
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
+  await new Promise(() => {}); // 常驻：信号触发优雅停机（job 为 detached 不受影响）
+  return 0;
+}
+
 // ---------------------------------------------------------------- entrypoint
 
 async function main(): Promise<number> {
@@ -203,6 +230,10 @@ async function main(): Promise<number> {
       plan: { type: 'string' },
       auto: { type: 'boolean' },
       interval: { type: 'string' },
+      host: { type: 'string' },
+      port: { type: 'string' },
+      token: { type: 'string' },
+      'state-root': { type: 'string' },
       help: { type: 'boolean', short: 'h' },
     },
     allowPositionals: true,
@@ -248,6 +279,8 @@ async function main(): Promise<number> {
     case 'report':
       if (!arg(0)) fail('report requires <run-id>', 2);
       return cmdReport(arg(0));
+    case 'web':
+      return cmdWeb(values.host, values.port, values.token, values['state-root']);
     default:
       fail(`unknown command: ${sub}（ersi --help）`, 2);
   }
