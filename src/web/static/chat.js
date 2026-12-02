@@ -216,11 +216,19 @@ function addToolItem(payload, target = timeline) {
     toolInFlight.set(payload.toolCallId ?? `t-${toolGroup.count}`, { item, startedAt: Date.now() });
   } else {
     const inflight = payload.toolCallId ? toolInFlight.get(payload.toolCallId) : undefined;
-    const dur = inflight ? Math.max(1, Math.round((Date.now() - inflight.startedAt) / 1000)) : null;
-    const failed = /failed|aborted|mismatch|rejected|exit [1-9]/i.test(payload.text ?? '');
+    const dur = payload.durationMs != null
+      ? Math.max(1, Math.round(payload.durationMs / 1000))
+      : (inflight ? Math.max(1, Math.round((Date.now() - inflight.startedAt) / 1000)) : null);
+    const failed = payload.isError === true || /failed|aborted|mismatch|rejected|exit [1-9]/i.test(payload.text ?? '');
+    const statusText = `${failed ? '失败' : '完成'}${dur ? ` · ${dur}s` : ''}`;
     const item = inflight ? inflight.item : el('div', 'tool-item');
-    renderToolItem(item, label, stepDetail(payload) || '', `${failed ? '失败' : '完成'}${dur ? ` · ${dur}s` : ''}`, failed ? 'fail' : 'ok');
-    if (!inflight) {
+    if (inflight) {
+      // 就地更新状态（保留 start 时的动作标签与细节摘录）
+      const old = item.querySelector('.tool-status');
+      if (old) item.removeChild(old);
+      item.appendChild(el('span', `tool-status ${failed ? 'fail' : 'ok'}`, statusText));
+    } else {
+      renderToolItem(item, label, stepDetail(payload) || '', statusText, failed ? 'fail' : 'ok');
       toolGroup.list.appendChild(item);
     }
     if (payload.toolCallId) toolInFlight.delete(payload.toolCallId);

@@ -28,6 +28,9 @@ export const ERSI_CHAT_GUIDE = `## DreamGrad 操作指引（E-RSI 推理引擎�
 - 登录/凭证类任务标准流：ersi_workspace_browser open 打开登录页 → 请用户在弹出窗口完成登录（绝不代填凭据、绝不读取凭据字段）→ 用户确认后 ersi_wbterm_auth sync → ersi_wbterm_auth login <service> --name <n> → ersi_wbterm exec 'hostname' 验证。
 - 变更底线：计划冻结/执行/续跑只能由用户在浏览器界面点击确认；你只能准备草稿并引导用户操作，不能绕过。
 - 优先用专属工具完成任务，不要无谓地 ls/find/grep 探索文件系统；远端命令优先 ersi_wbterm（自动 pod 身份核对）。
+- 环境事实：wbterm 二进制在 \$LLM_RSI/bin/wbterm（LLM_RSI 环境变量指向 llm-rsi 仓库，默认 ../llm-rsi）；**不要用 which/find 找它**，直接用或走 ersi_wbterm / ersi_wbterm_auth。
+- 浏览器/CDP/凭证操作一律用 ersi_workspace_browser 与 ersi_wbterm_auth（内部已封装 CDP 与 sync）；**不要自己写 playwright/puppeteer/CDP 脚本**。
+- 行动纪律：动手前先想清楚（必要时先 status 确认）；同一命令失败先分析原因，**不要连续盲目重试**。
 - 回复简洁，用中文。`;
 
 export function defaultPiHubBindings(): PiHubBindings {
@@ -81,14 +84,26 @@ function project(event: unknown, toolNames: Map<string, string>): WebChatEvent |
     args?: unknown;
     input?: unknown;
     content?: { type: string; text?: string }[];
+    result?: { content?: { type: string; text?: string }[] };
+    durationMs?: number;
+    isError?: boolean;
   };
   const at = new Date().toISOString();
   if (e.type === 'message_update' && e.assistantMessageEvent?.type === 'text_delta') {
     return { seq: 0, kind: 'assistant', payload: { delta: e.assistantMessageEvent.delta ?? '' }, at };
   }
-  // SDK 实际事件名：tool_execution_start / tool_result（tool_call 只是扩展钩子，不会到 subscribe）
+  // SDK 会话事件：tool_execution_start / tool_execution_end（tool_call/tool_result 只是扩展钩子，不会到 subscribe）
   if (e.type === 'tool_execution_start') {
     return { seq: 0, kind: 'tool', payload: { phase: 'start', name: e.toolName, toolCallId: e.toolCallId, args: e.args }, at };
+  }
+  if (e.type === 'tool_execution_end') {
+    const text = (e.result?.content ?? [])
+      .filter((c) => c.type === 'text' && typeof c.text === 'string')
+      .map((c) => c.text ?? '')
+      .join('\n')
+      .slice(0, 2000);
+    // end 事件自带 toolName 与 SDK 实测 durationMs/isError，前端据此关闭「进行中」
+    return { seq: 0, kind: 'tool', payload: { phase: 'result', toolCallId: e.toolCallId, name: e.toolName, text, durationMs: e.durationMs, isError: e.isError }, at };
   }
   if (e.type === 'tool_result') {
     const text = (e.content ?? [])

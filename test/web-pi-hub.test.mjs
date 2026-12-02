@@ -102,16 +102,23 @@ test('same chatId reuses the session; disposeChat disposes', async () => {
   assert.equal(s1.isDisposed(), true);
 });
 
-test('tool events projected from SDK tool_execution_start / tool_result', async () => {
+test('tool events projected from SDK tool_execution_start / tool_execution_end', async () => {
   const root = mkdtempSync(join(tmpdir(), 'ersi-pihub-4-'));
   const record = [];
   const bindings = fakeBindings(record);
   const hub = createPiHub({ stateRoot: root, user: 'admin', bindings });
-  // 自定义 prompt 行为：真实 SDK 事件名（tool_execution_start / tool_result / agent_settled）
+  // 自定义 prompt 行为：真实 SDK 会话事件（tool_execution_start / tool_execution_end / agent_settled）
   const session = await hub.ensureChat('chat-1');
   session.prompt = async () => {
     session.emit({ type: 'tool_execution_start', toolName: 'ersi_status', toolCallId: 't1', args: { runId: 'r1' } });
-    session.emit({ type: 'tool_result', toolCallId: 't1', content: [{ type: 'text', text: 'running' }] });
+    session.emit({
+      type: 'tool_execution_end',
+      toolCallId: 't1',
+      toolName: 'ersi_status',
+      result: { content: [{ type: 'text', text: 'running' }] },
+      durationMs: 3200,
+      isError: false,
+    });
     session.emit({ type: 'agent_settled' });
   };
   const events = [];
@@ -120,9 +127,18 @@ test('tool events projected from SDK tool_execution_start / tool_result', async 
   const result = events.find((e) => e.kind === 'tool' && e.payload.phase === 'result');
   assert.ok(start, 'tool start projected');
   assert.equal(start.payload.name, 'ersi_status');
-  assert.ok(result, 'tool result projected');
+  assert.ok(result, 'tool result projected from tool_execution_end');
   assert.equal(result.payload.text, 'running');
-  assert.equal(result.payload.name, 'ersi_status', 'tool name mapped back from start event');
+  assert.equal(result.payload.name, 'ersi_status', 'toolName carried by end event');
+  assert.equal(result.payload.durationMs, 3200, 'SDK duration passed through');
+  assert.equal(result.payload.isError, false);
   const done = events.filter((e) => e.kind === 'assistant' && e.payload.done);
   assert.equal(done.length, 1, 'done only at agent_settled');
+});
+
+test('ERSI_CHAT_GUIDE anti-wandering rules: wbterm path known, no playwright scripts, no blind retries', () => {
+  assert.ok(ERSI_CHAT_GUIDE.includes('$LLM_RSI/bin/wbterm'), 'wbterm location stated');
+  assert.ok(ERSI_CHAT_GUIDE.includes('不要用 which/find'), 'no binary hunting');
+  assert.ok(ERSI_CHAT_GUIDE.includes('不要自己写 playwright'), 'no ad-hoc playwright scripts');
+  assert.ok(ERSI_CHAT_GUIDE.includes('不要连续盲目重试'), 'analyze before retry');
 });
