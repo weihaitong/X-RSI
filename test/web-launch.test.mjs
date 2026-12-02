@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { createServer } from 'node:http';
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
@@ -22,7 +22,7 @@ function tmpStateRoot() {
 function spawnWeb(args, { waitMs = 8000 } = {}) {
   const child = spawn(bin, ['web', ...args], {
     encoding: 'utf8',
-    env: { ...process.env, PATH: `${nodeDir}:/usr/bin:/bin` },
+    env: { ...process.env, ERSI_LLM_RSI: resolve(import.meta.dirname, 'fixtures/fake-llm-rsi'), PATH: `${nodeDir}:/usr/bin:/bin` },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   const log = { stdout: '', stderr: '' };
@@ -103,4 +103,38 @@ test('SIGTERM → graceful exit 0', async () => {
   w.child.kill('SIGTERM');
   const code = await new Promise((r) => w.child.on('exit', r));
   assert.equal(code, 0);
+});
+
+test('SIGTERM with open job SSE connection → still exits 0', async () => {
+  // 有活跃长连接（jobs SSE 持续轮询）时，停机也必须完成（closeAllConnections + 兜底）
+  const fakeLlm = resolve(import.meta.dirname, 'fixtures/fake-llm-rsi');
+  const runId = '20261202-050000-launch';
+  const runDir = join(fakeLlm, 'experiments', runId);
+  mkdirSync(runDir, { recursive: true });
+  writeFileSync(join(runDir, 'plan.json'), '{}');
+  writeFileSync(
+    join(runDir, 'state.json'),
+    JSON.stringify({ runId, phase: 'running', round: 1, step: 'apply', queue: [], winsInARow: {}, pendingConfirm: null, rounds: [], paused: null }),
+  );
+  const w = spawnWeb(['--port', '0', '--token', 't3', '--state-root', tmpStateRoot()]);
+  await w.wait();
+  const url = /web console: (http:\/\/[^\s]+)/.exec(w.log.stdout)[1];
+  const login = await fetch(`${url}/api/auth/login`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ token: 't3' }) });
+  const cookie = login.headers.getSetCookie().find((s) => s.startsWith('ersi_session=')).split(';')[0];
+  // 打开 job SSE（running → 保持长连）
+  const sse = await fetch(`${url}/api/ops/jobs/${runId}/events`, { headers: { cookie } });
+  const reader = sse.body.getReader();
+  await reader.read(); // 收一帧，确认连接建立
+  w.child.kill('SIGTERM');
+  const code = await new Promise((r) => {
+    const t = setTimeout(() => {
+      w.child.kill('SIGKILL');
+      r(124);
+    }, 8000);
+    w.child.on('exit', (c) => {
+      clearTimeout(t);
+      r(c);
+    });
+  });
+  assert.equal(code, 0, 'exits 0 despite open SSE');
 });
