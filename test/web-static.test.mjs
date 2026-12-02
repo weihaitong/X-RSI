@@ -430,3 +430,13 @@ test('session row: relative time per row + hover preview card with first message
   assert.ok(css.includes('.session-time') && css.includes('.session-hover'), 'time + hover card styles');
   assert.ok(css.includes('-webkit-line-clamp'), 'first-message preview clamped to lines');
 });
+
+test('session list: expand toggle collapses back; menu trigger visible at rest', () => {
+  const js = readFileSync(join(staticDir, 'chat.js'), 'utf8');
+  const css = readFileSync(join(staticDir, 'chat.css'), 'utf8');
+  assert.ok(js.includes('sessionListExpanded'), 'expand/collapse state tracked');
+  assert.ok(js.includes('sessionListExpanded = !sessionListExpanded'), 'toggle on click');
+  assert.ok(js.includes('收起'), 'collapse label');
+  assert.ok(/.session-more\s*\{[^}]*opacity:\s*0\.4[0-9]/.test(css), 'menu trigger dimmed but visible at rest');
+  assert.ok(css.includes('.session:hover .session-more'), 'full opacity on row hover');
+});

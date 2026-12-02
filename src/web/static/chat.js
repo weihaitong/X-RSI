@@ -93,23 +93,32 @@ $('#login-form').addEventListener('submit', async (e) => {
 
 // ---------------------------------------------------------------- 会话列表
 
+let fullSessionList = []; // 最近一次拉取的全量列表（展开/收起切换用，无需重复请求）
+let sessionListExpanded = false; // 展开态：全量；收起态：最近 10 条
+
 async function loadSessions() {
   const { status, json } = await api('/api/chat/sessions');
   if (status !== 200) return;
-  renderSessionList(json.slice(0, 10));
-  if (json.length > 10) {
-    const more = $('#show-more');
-    more.classList.remove('hidden');
-    more.textContent = `展开其余 ${json.length - 10} 个会话`;
-  } else {
-    $('#show-more').classList.add('hidden');
-  }
+  fullSessionList = json;
+  renderSessionList(sessionListExpanded ? json : json.slice(0, 10));
+  updateShowMore();
 }
 
-$('#show-more').addEventListener('click', async () => {
-  const { json } = await api('/api/chat/sessions');
-  renderSessionList(json);
-  $('#show-more').classList.add('hidden');
+/** 展开/收起切换按钮：全量 ↔ 最近 10 条，同一按钮双向切换。 */
+function updateShowMore() {
+  const more = $('#show-more');
+  if (fullSessionList.length <= 10) {
+    more.classList.add('hidden');
+    return;
+  }
+  more.classList.remove('hidden');
+  more.textContent = sessionListExpanded ? '收起' : `展开其余 ${fullSessionList.length - 10} 个会话`;
+}
+
+$('#show-more').addEventListener('click', () => {
+  sessionListExpanded = !sessionListExpanded;
+  renderSessionList(sessionListExpanded ? fullSessionList : fullSessionList.slice(0, 10));
+  updateShowMore();
 });
 
 /** 距今相对时间：刚刚 / N分钟 / N小时 / N天 / N个月 / N年（照外部工作台会话行）。 */
