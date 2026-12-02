@@ -2,7 +2,7 @@
 // 事件按 seq 自增；分页按 seq 倒序取页（limit + beforeId 游标）。
 // 聊天会话元数据（列表/标题）落 web index.json。
 
-import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { loadWebIndex, saveWebIndex, webDirs, type ChatMeta } from './webstate.ts';
 
@@ -104,5 +104,18 @@ export async function renameChat(stateRoot: string, user: string, chatId: string
   if (!meta) return false;
   meta.title = title.trim();
   await saveWebIndex(stateRoot, index);
+  return true;
+}
+
+/** 删除会话：index 元数据 + JSONL 文件 + seq 计数缓存一并清掉；找不到 → false。 */
+export async function deleteChat(stateRoot: string, user: string, chatId: string): Promise<boolean> {
+  const index = await loadWebIndex(stateRoot);
+  const meta = index.chats.find((c) => c.chatId === chatId && c.user === user);
+  if (!meta) return false;
+  index.chats = index.chats.filter((c) => c !== meta);
+  await saveWebIndex(stateRoot, index);
+  const file = chatFile(stateRoot, user, chatId);
+  rmSync(file, { force: true });
+  seqCache.delete(file);
   return true;
 }

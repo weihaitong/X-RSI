@@ -353,3 +353,22 @@ test('chat rename: title updated (trimmed), order stable, guarded 400/404/403', 
   assert.equal((await req(`${srv.url}/api/chat/sessions/c1/rename`, { method: 'POST', body: { title: 't' }, cookie, csrf: false })).status, 403, 'csrf required');
   assert.equal((await req(`${srv.url}/api/chat/sessions/c1/rename`, { method: 'POST', body: { title: 't' } })).status, 401, 'auth required');
 });
+
+test('chat delete: meta + JSONL removed; recreated chatId restarts at seq 1', async () => {
+  const { srv, secrets, root } = await startServer();
+  const login = await req(`${srv.url}/api/auth/login`, { method: 'POST', body: { token: secrets.token }, csrf: false });
+  const cookie = cookieValue(login.cookies);
+  await req(`${srv.url}/api/chat/events`, { method: 'POST', body: { chatId: 'c1', kind: 'user', payload: { text: 'x' } }, cookie });
+  const file = join(root, 'web', 'chats', 'admin', 'c1.jsonl');
+  assert.ok(existsSync(file), 'jsonl exists before delete');
+  const ok = await req(`${srv.url}/api/chat/sessions/c1`, { method: 'DELETE', body: {}, cookie });
+  assert.equal(ok.status, 200);
+  assert.ok(!existsSync(file), 'jsonl removed from disk');
+  const list = await req(`${srv.url}/api/chat/sessions`, { cookie });
+  assert.ok(!list.json.some((c) => c.chatId === 'c1'), 'meta removed from index');
+  assert.equal((await req(`${srv.url}/api/chat/sessions/c1`, { method: 'DELETE', body: {}, cookie })).status, 404, 'double delete');
+  assert.equal((await req(`${srv.url}/api/chat/sessions/bad%2Fid`, { method: 'DELETE', body: {}, cookie })).status, 400, 'invalid chat-id');
+  assert.equal((await req(`${srv.url}/api/chat/sessions/c1`, { method: 'DELETE', body: {}, cookie, csrf: false })).status, 403, 'csrf required');
+  const re = await req(`${srv.url}/api/chat/events`, { method: 'POST', body: { chatId: 'c1', kind: 'user', payload: { text: 'x' } }, cookie });
+  assert.equal(re.json.seq, 1, 'same chatId recreated starts at seq 1 (seqCache cleared)');
+});

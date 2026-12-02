@@ -9,7 +9,7 @@ import { dirname, extname, join } from 'node:path';
 import { resolveLlmRsiPath } from '../config.ts';
 import { checkOrigin, requireCsrf, issueSessionCookie, verifyBootToken, verifySessionCookie, type BootSecrets } from './auth.ts';
 import { resolveArtifact } from './artifacts.ts';
-import { appendChatEvent, listChats, readChatEvents, renameChat, touchChat } from './history.ts';
+import { appendChatEvent, deleteChat, listChats, readChatEvents, renameChat, touchChat } from './history.ts';
 import { tailJobLog } from './jobs.ts';
 import { opApprove, opDraft, opGate, opPlan, opRun, opResume, opStatus, validateRunId, type WebOpsCtx } from './ops.ts';
 import type { PiHub } from './pi-hub.ts';
@@ -231,6 +231,21 @@ export async function createWebServer(opts: WebServerOpts): Promise<{ server: Re
           return;
         }
         if (!(await renameChat(stateRoot, user, chatId, title))) {
+          sendJson(res, 404, { error: 'chat not found' });
+          return;
+        }
+        sendJson(res, 200, {});
+        return;
+      }
+      if (req.method === 'DELETE' && segments.length === 4 && segments[0] === 'api' && segments[1] === 'chat' && segments[2] === 'sessions') {
+        const user = requireMutationGuard();
+        if (user === null) return;
+        const chatId = segments[3];
+        if (!/^[A-Za-z0-9._-]{1,64}$/.test(chatId)) {
+          sendJson(res, 400, { error: 'invalid chat-id' });
+          return;
+        }
+        if (!(await deleteChat(stateRoot, user, chatId))) {
           sendJson(res, 404, { error: 'chat not found' });
           return;
         }
