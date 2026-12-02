@@ -1,0 +1,252 @@
+// HTTP 服务集成：auth/gate/ops/artifacts/SSE 全链路（fake hub + fake spawn + 真实 http）。
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, writeFileSync, readFileSync, existsSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { newBootSecrets } from '../src/web/auth.ts';
+import { createWebServer } from '../src/web/server.ts';
+import { loadWebIndex } from '../src/web/webstate.ts';
+import { sha256Text } from '../src/config.ts';
+
+const repoRoot = resolve(import.meta.dirname, '..');
+const fakeLlm = resolve(import.meta.dirname, 'fixtures/fake-llm-rsi');
+
+const CSRF = 'ersi-web';
+
+const openServers = [];
+test.afterEach(async () => {
+  while (openServers.length > 0) {
+    const s = openServers.pop();
+    await new Promise((r) => s.close(r));
+  }
+});
+
+function fakeHub() {
+  return {
+    ensureChat: async () => ({ prompt: async () => {}, subscribe: () => () => {}, dispose() {} }),
+    prompt: async function* (chatId, text) {
+      yield { seq: 1, kind: 'user', payload: { text }, at: '2026-12-02T00:00:00Z' };
+      yield { seq: 2, kind: 'assistant', payload: { delta: 'ok' }, at: '2026-12-02T00:00:01Z' };
+      yield { seq: 3, kind: 'assistant', payload: { delta: '', done: true }, at: '2026-12-02T00:00:02Z' };
+    },
+    disposeChat: async () => {},
+  };
+}
+
+function setupRunDir(runId, { md } = {}) {
+  const runDir = join(fakeLlm, 'experiments', runId);
+  mkdirSync(runDir, { recursive: true });
+  const candidate = { id: 'c1', delta: '--max-num-seqs=224', kind: 'single', pod: 'prefill', engramClass: false, expected: 'x', rationale: 't' };
+  writeFileSync(join(runDir, 'workload.json'), '{}');
+  writeFileSync(
+    join(runDir, 'candidates.draft.json'),
+    JSON.stringify({ target: 'dsv41flash', maxRounds: 2, workload: join(runDir, 'workload.json'), candidates: [candidate] }),
+  );
+  writeFileSync(join(runDir, 'candidates.draft.md'), md ?? '- ✅ c1 --max-num-seqs=224（prefill）— t\n');
+  return runDir;
+}
+
+async function startServer({ now } = {}) {
+  const root = mkdtempSync(join(tmpdir(), 'ersi-srv-'));
+  const secrets = newBootSecrets();
+  const spawnLog = [];
+  const spawned = [];
+  const deps = { hub: fakeHub(), spawnImpl: (cmd, args, opts) => { spawnLog.push({ cmd, args, opts }); const p = { pid: 99999, unref() {} }; spawned.push(p); return p; } };
+  if (now) deps.now = now;
+  const srv = await createWebServer({ stateRoot: root, secrets, host: '127.0.0.1', port: 0, deps });
+  openServers.push(srv.server);
+  return { srv, root, secrets, spawnLog, spawned, url: srv.url };
+}
+
+async function req(url, { method = 'GET', body, cookie, csrf = true, headers = {} } = {}) {
+  const h = { ...headers };
+  if (cookie) h.cookie = `ersi_session=${cookie}`;
+  if (body !== undefined) h['content-type'] = 'application/json';
+  if (csrf && method !== 'GET') h['x-requested-with'] = CSRF;
+  const res = await fetch(url, { method, headers: h, body: body === undefined ? undefined : JSON.stringify(body) });
+  const text = await res.text();
+  let json = null;
+  try {
+    json = JSON.parse(text);
+  } catch {
+    // 非 JSON 响应
+  }
+  return { status: res.status, json, text, setCookie: res.headers.get('set-cookie'), cookies: res.headers.getSetCookie() };
+}
+
+function cookieValue(setCookies) {
+  const c = (setCookies ?? []).find((s) => s.startsWith('ersi_session='));
+  return c ? c.split(';')[0].split('=')[1] : null;
+}
+
+test('login flow: 401 before, wrong token 401, correct token issues cookie', async () => {
+  const { srv, secrets } = await startServer();
+  const r1 = await req(`${srv.url}/api/chat/sessions`);
+  assert.equal(r1.status, 401);
+  const r2 = await req(`${srv.url}/api/auth/login`, { method: 'POST', body: { token: 'wrong' }, csrf: false });
+  assert.equal(r2.status, 401);
+  const r3 = await req(`${srv.url}/api/auth/login`, { method: 'POST', body: { token: secrets.token }, csrf: false });
+  assert.equal(r3.status, 200);
+  const cookie = cookieValue(r3.cookies);
+  assert.ok(cookie, 'cookie issued');
+  const r4 = await req(`${srv.url}/api/chat/sessions`, { cookie });
+  assert.equal(r4.status, 200);
+  // CSRF 缺失 → 403
+  const r5 = await req(`${srv.url}/api/ops/run`, { method: 'POST', body: { runId: 'x', gate: 'y' }, cookie, csrf: false });
+  assert.equal(r5.status, 403);
+});
+
+test('approve content binding: tampered draft → 409; re-confirm → 200 frozen', async () => {
+  const { srv, secrets } = await startServer();
+  process.env.ERSI_LLM_RSI = fakeLlm;
+  const runId = '20261202-040000-srv';
+  setupRunDir(runId);
+  const login = await req(`${srv.url}/api/auth/login`, { method: 'POST', body: { token: secrets.token }, csrf: false });
+  const cookie = cookieValue(login.cookies);
+  const draft = await req(`${srv.url}/api/draft/${runId}`, { cookie });
+  assert.equal(draft.status, 200);
+  assert.equal(draft.json.payloadHash, sha256Text(draft.json.md));
+  const gate = await req(`${srv.url}/api/ops/gate`, { method: 'POST', body: { op: 'approve', runId, payloadHash: draft.json.payloadHash }, cookie });
+  assert.equal(gate.status, 200);
+  assert.ok(gate.json.gate);
+  // 篡改草稿
+  writeFileSync(join(fakeLlm, 'experiments', runId, 'candidates.draft.md'), '- ✅ c1 --max-num-seqs=224（prefill）— t\n- ✅ c2 hacked\n');
+  const tampered = await req(`${srv.url}/api/ops/approve`, { method: 'POST', body: { runId, gate: gate.json.gate }, cookie });
+  assert.equal(tampered.status, 409, 'stale draft rejected');
+  assert.ok(!existsSync(join(fakeLlm, 'experiments', runId, 'plan.json')), 'not frozen');
+  // 重新确认 → 冻结
+  const draft2 = await req(`${srv.url}/api/draft/${runId}`, { cookie });
+  const gate2 = await req(`${srv.url}/api/ops/gate`, { method: 'POST', body: { op: 'approve', runId, payloadHash: draft2.json.payloadHash }, cookie });
+  const ok = await req(`${srv.url}/api/ops/approve`, { method: 'POST', body: { runId, gate: gate2.json.gate }, cookie });
+  assert.equal(ok.status, 200, ok.text);
+  assert.ok(ok.json.digest);
+  assert.ok(existsSync(join(fakeLlm, 'experiments', runId, 'plan.json')), 'frozen');
+  delete process.env.ERSI_LLM_RSI;
+});
+
+test('approve with missing/bad/expired gate → 403', async () => {
+  let t = 1_700_000_000_000;
+  const { srv, secrets } = await startServer({ now: () => t });
+  process.env.ERSI_LLM_RSI = fakeLlm;
+  const runId = '20261202-040100-srv';
+  setupRunDir(runId);
+  const login = await req(`${srv.url}/api/auth/login`, { method: 'POST', body: { token: secrets.token }, csrf: false });
+  const cookie = cookieValue(login.cookies);
+  const draft = await req(`${srv.url}/api/draft/${runId}`, { cookie });
+  const gate = await req(`${srv.url}/api/ops/gate`, { method: 'POST', body: { op: 'approve', runId, payloadHash: draft.json.payloadHash }, cookie });
+  const missing = await req(`${srv.url}/api/ops/approve`, { method: 'POST', body: { runId }, cookie });
+  assert.equal(missing.status, 403);
+  const bad = await req(`${srv.url}/api/ops/approve`, { method: 'POST', body: { runId, gate: 'garbage.token' }, cookie });
+  assert.equal(bad.status, 403);
+  t += 11 * 60_000; // 超过 10 分钟 TTL
+  const expired = await req(`${srv.url}/api/ops/approve`, { method: 'POST', body: { runId, gate: gate.json.gate }, cookie });
+  assert.equal(expired.status, 403);
+  delete process.env.ERSI_LLM_RSI;
+});
+
+test('artifact route: whitelist enforced, traversal blocked', async () => {
+  const { srv, secrets } = await startServer();
+  process.env.ERSI_LLM_RSI = fakeLlm;
+  const runId = '20261202-040200-srv';
+  const runDir = setupRunDir(runId);
+  writeFileSync(join(runDir, 'SUMMARY.md'), '# summary');
+  const login = await req(`${srv.url}/api/auth/login`, { method: 'POST', body: { token: secrets.token }, csrf: false });
+  const cookie = cookieValue(login.cookies);
+  const ok = await req(`${srv.url}/api/artifacts/${runId}/SUMMARY.md`, { cookie });
+  assert.equal(ok.status, 200);
+  assert.ok(ok.text.includes('# summary'));
+  const notWhitelisted = await req(`${srv.url}/api/artifacts/${runId}/candidates.draft.md`, { cookie });
+  assert.equal(notWhitelisted.status, 404);
+  const traversal = await req(`${srv.url}/api/artifacts/${runId}/..%2f..%2fetc%2fpasswd`, { cookie });
+  assert.equal(traversal.status, 404);
+  const escape = await req(`${srv.url}/api/artifacts/${runId}/%2e%2e%2fplan.json`, { cookie });
+  assert.equal(escape.status, 404);
+  delete process.env.ERSI_LLM_RSI;
+});
+
+test('chat messages: SSE frames with v:1 envelope; history pagination shape', async () => {
+  const { srv, secrets } = await startServer();
+  const login = await req(`${srv.url}/api/auth/login`, { method: 'POST', body: { token: secrets.token }, csrf: false });
+  const cookie = cookieValue(login.cookies);
+  const res = await fetch(`${srv.url}/api/chat/messages`, {
+    method: 'POST',
+    headers: { cookie: `ersi_session=${cookie}`, 'content-type': 'application/json', 'x-requested-with': CSRF },
+    body: JSON.stringify({ chatId: 'c1', message: 'hi' }),
+  });
+  assert.equal(res.status, 200);
+  assert.ok(res.headers.get('content-type').includes('text/event-stream'));
+  const text = await res.text();
+  const frames = text.split('\n\n').filter((f) => f.startsWith('data: ')).map((f) => JSON.parse(f.slice(6)));
+  assert.ok(frames.length >= 3);
+  assert.equal(frames[0].v, 1);
+  assert.equal(frames[0].kind, 'user');
+  const hist = await req(`${srv.url}/api/chat/sessions/c1/messages?limit=50`, { cookie });
+  assert.equal(hist.status, 200);
+  assert.ok(Array.isArray(hist.json.messages));
+  assert.equal(typeof hist.json.hasMore, 'boolean');
+  assert.equal(hist.json.nextCursor === null || typeof hist.json.nextCursor === 'number', true);
+});
+
+test('run endpoint: gate required, spawns job with LLM_RSI env', async () => {
+  const { srv, secrets, spawnLog, root } = await startServer();
+  process.env.ERSI_LLM_RSI = fakeLlm;
+  const runId = '20261202-040300-srv';
+  const runDir = setupRunDir(runId);
+  // 冻结：写 plan.json（auto 模式，isolated 档案）
+  const plan = {
+    runId, target: 'dsv41flash', mode: 'auto', candidates: [{ id: 'c1', delta: '--max-num-seqs=224', kind: 'single', pod: 'prefill' }],
+    maxRounds: 2, workloadPath: join(runDir, 'workload.json'), window: { start: '00:00', end: '24:00' },
+    yamlSha256: 'x', digest: 'y',
+  };
+  writeFileSync(join(runDir, 'plan.json'), JSON.stringify(plan));
+  const login = await req(`${srv.url}/api/auth/login`, { method: 'POST', body: { token: secrets.token }, csrf: false });
+  const cookie = cookieValue(login.cookies);
+  // run gate 绑定 plan.json 原文哈希
+  const planHash = sha256Text(readFileSync(join(runDir, 'plan.json'), 'utf8'));
+  const gate = await req(`${srv.url}/api/ops/gate`, { method: 'POST', body: { op: 'run', runId, payloadHash: planHash }, cookie });
+  const r = await req(`${srv.url}/api/ops/run`, { method: 'POST', body: { runId, gate: gate.json.gate }, cookie });
+  assert.equal(r.status, 200, r.text);
+  assert.equal(spawnLog.length, 1);
+  assert.deepEqual(spawnLog[0].args.slice(-4), ['run', '--plan', runId, '--auto']);
+  assert.equal(spawnLog[0].opts.env.LLM_RSI, fakeLlm);
+  const idx = await loadWebIndex(root);
+  assert.equal(idx.jobs.length, 1);
+  delete process.env.ERSI_LLM_RSI;
+});
+
+test('status endpoint: read-only snapshot; invalid runId rejected', async () => {
+  const { srv, secrets } = await startServer();
+  process.env.ERSI_LLM_RSI = fakeLlm;
+  const runId = '20261202-040400-srv';
+  const runDir = setupRunDir(runId);
+  writeFileSync(join(runDir, 'plan.json'), '{}');
+  writeFileSync(join(runDir, 'state.json'), JSON.stringify({ runId, phase: 'running', round: 1, step: 'apply', queue: [], winsInARow: {}, pendingConfirm: null, rounds: [], paused: null }));
+  const login = await req(`${srv.url}/api/auth/login`, { method: 'POST', body: { token: secrets.token }, csrf: false });
+  const cookie = cookieValue(login.cookies);
+  const s = await req(`${srv.url}/api/ops/status/${runId}`, { cookie });
+  assert.equal(s.status, 200);
+  assert.equal(s.json.phase, 'running');
+  const bad = await req(`${srv.url}/api/ops/status/..%2f..%2fetc`, { cookie });
+  assert.ok([400, 404].includes(bad.status));
+  delete process.env.ERSI_LLM_RSI;
+});
+
+test('jobs SSE: emits phase frame and closes on terminal', async () => {
+  const { srv, secrets } = await startServer();
+  process.env.ERSI_LLM_RSI = fakeLlm;
+  const runId = '20261202-040500-srv';
+  const runDir = setupRunDir(runId);
+  writeFileSync(join(runDir, 'plan.json'), '{}');
+  writeFileSync(join(runDir, 'state.json'), JSON.stringify({ runId, phase: 'completed', round: 1, step: 'judge', queue: [], winsInARow: {}, pendingConfirm: null, rounds: [], paused: null }));
+  const login = await req(`${srv.url}/api/auth/login`, { method: 'POST', body: { token: secrets.token }, csrf: false });
+  const cookie = cookieValue(login.cookies);
+  const res = await fetch(`${srv.url}/api/ops/jobs/${runId}/events`, { headers: { cookie: `ersi_session=${cookie}` } });
+  const text = await res.text();
+  const frames = text.split('\n\n').filter((f) => f.startsWith('data: ')).map((f) => JSON.parse(f.slice(6)));
+  assert.ok(frames.length >= 1);
+  assert.equal(frames[0].v, 1);
+  assert.equal(frames[0].kind, 'job');
+  assert.equal(frames[0].payload.phase, 'completed');
+  delete process.env.ERSI_LLM_RSI;
+});
