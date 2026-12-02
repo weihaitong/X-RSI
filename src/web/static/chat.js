@@ -45,6 +45,7 @@ const state = {
   draft: null, // {runId, payloadHash}
   plan: null, // {runId, payloadHash, mode}
   streaming: false,
+  streamingChatId: null, // 流式中的会话（换会话浏览时 ≠ chatId）
   busy: false,
 };
 
@@ -56,6 +57,7 @@ function updateSendState() {
 /** 运行中状态：锁输入框、行内「正在思考…」、工具组「进行中」标记随 streaming 联动。 */
 function setStreaming(on) {
   state.streaming = on;
+  if (!on) state.streamingChatId = null;
   $('#input').disabled = on;
   updateSendState();
   if (!on) removeThinkingInline();
@@ -181,14 +183,22 @@ function renderSessionMenu() {
     const title = window.prompt('会话名称', c.title || '');
     closeSessionMenu();
     if (title !== null && title.trim() && title.trim() !== c.title) {
+      if (title.trim().length > 40) {
+        addBubble('system', { error: '标题不能超过 40 字' });
+        return;
+      }
       const { status } = await api(`/api/chat/sessions/${c.chatId}/rename`, { method: 'POST', body: { title: title.trim() } });
-      if (status !== 200) return;
+      if (status !== 200) {
+        addBubble('system', { error: `重命名失败 ${status}` });
+        return;
+      }
       await loadSessions();
     }
   });
   const del = el('button', 'is-danger', '删除会话');
-  // 流式中的会话不可删：JSONL 删掉后事件续写会产生孤儿文件
-  del.disabled = state.chatId === c.chatId && state.streaming;
+  // 流式中的会话不可删：JSONL 删掉后事件续写会产生孤儿文件；
+  // 跟的是流式中的会话（streamingChatId），换会话浏览时防线不失效
+  del.disabled = state.streaming && state.streamingChatId === c.chatId;
   del.title = del.disabled ? '对话进行中，无法删除' : '';
   del.addEventListener('click', () => {
     sessionMenu.confirming = true;
@@ -199,14 +209,25 @@ function renderSessionMenu() {
 }
 
 async function confirmDeleteChat(c) {
-  const { status } = await api(`/api/chat/sessions/${c.chatId}`, { method: 'DELETE', body: {} });
-  closeSessionMenu();
-  if (status !== 200) return;
+  closeSessionMenu(); // 先关菜单：401 时 showLogin 接管，菜单不悬空
+  let status = 0;
+  try {
+    ({ status } = await api(`/api/chat/sessions/${c.chatId}`, { method: 'DELETE', body: {} }));
+  } catch {
+    return; // 401：api() 已切登录页
+  }
+  if (status !== 200) {
+    addBubble('system', { error: `删除失败 ${status}` });
+    await loadSessions();
+    return;
+  }
   if (state.chatId === c.chatId) resetToNewChat();
   await loadSessions();
 }
 
 document.addEventListener('mousedown', (e) => {
+  // 跳过 ⋯ 按钮自身：其 click 处理器负责开合切换（mousedown 先于 click 会先关再开）
+  if (e.target.closest('.session-more')) return;
   if (sessionMenu.chat && !$('#session-menu').contains(e.target)) closeSessionMenu();
 });
 window.addEventListener('scroll', () => {
@@ -771,6 +792,7 @@ async function send() {
     return;
   }
   setStreaming(true);
+  state.streamingChatId = state.chatId; // 已有会话立即锁定；新会话由首帧回传
   $('#input').value = '';
   state.lastUserText = text; // 供「重试」按钮原样重发
   addBubble('user', { text }); // 内部重置本轮工具组状态
@@ -807,6 +829,7 @@ async function send() {
       // 首帧回传 chatId：新会话从此落到同一会话
       if (kind === 'system' && payload.chatId) {
         state.chatId = payload.chatId;
+        state.streamingChatId = payload.chatId;
         continue;
       }
       removeThinkingInline(); // 有实质内容到达 → 提示退场

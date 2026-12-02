@@ -397,3 +397,21 @@ test('session row menu: per-row ⋯ trigger, rename via prompt, in-menu delete c
   assert.ok(html.includes('id="session-menu"'), 'shared popover menu element');
   assert.ok(css.includes('session-menu') && css.includes('session-more'), 'menu + trigger styles');
 });
+
+test('session menu error/guard contracts: streaming chatId tracked, failures surfaced, toggle closes', () => {
+  const js = readFileSync(join(staticDir, 'chat.js'), 'utf8');
+  assert.ok(js.includes('state.streamingChatId = payload.chatId'), 'streaming chatId captured from system frame');
+  assert.ok(js.includes('state.streaming && state.streamingChatId === c.chatId'), 'delete disabled for the streaming chat, not the viewed one');
+  assert.ok(js.includes('重命名失败') && js.includes('删除失败'), 'rename/delete failures surfaced to the user');
+  assert.ok(js.includes(".closest('.session-more')"), 'outside-close skips the trigger button (mouse toggle works)');
+  const delFn = js.indexOf('async function confirmDeleteChat(c)');
+  const closeIdx = js.indexOf('closeSessionMenu();', delFn);
+  const apiIdx = js.indexOf('`/api/chat/sessions/${c.chatId}`', delFn);
+  assert.ok(closeIdx !== -1 && apiIdx !== -1 && closeIdx < apiIdx, 'delete closes menu before awaiting API (no stuck menu on 401)');
+});
+
+test('session row: long title keeps ellipsis in the new row layout', () => {
+  const css = readFileSync(join(staticDir, 'chat.css'), 'utf8');
+  assert.ok(/.session-title\s*\{[^}]*overflow:\s*hidden/.test(css), 'title span clips with overflow hidden');
+  assert.ok(/.session-title\s*\{[^}]*text-overflow:\s*ellipsis/.test(css), 'title span keeps ellipsis');
+});

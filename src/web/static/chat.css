@@ -111,7 +111,12 @@ body {
 .session:hover { background: var(--accent-soft); }
 /* 会话行 ⋯ 菜单按钮：hover 显现，不抢行点击 */
 .session { position: relative; }
-.session-title { display: block; padding-right: 26px; }
+.session-title {
+  display: block;
+  padding-right: 26px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 #sidebar .session-more {
   position: absolute;
   right: 6px;
