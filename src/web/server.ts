@@ -5,13 +5,13 @@
 import { randomUUID } from 'node:crypto';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { createReadStream } from 'node:fs';
-import { extname } from 'node:path';
+import { dirname, extname, join } from 'node:path';
 import { resolveLlmRsiPath } from '../config.ts';
 import { checkOrigin, requireCsrf, issueSessionCookie, verifyBootToken, verifySessionCookie, type BootSecrets } from './auth.ts';
 import { resolveArtifact } from './artifacts.ts';
 import { listChats, readChatEvents, touchChat } from './history.ts';
 import { tailJobLog } from './jobs.ts';
-import { opApprove, opDraft, opGate, opRun, opResume, opStatus, validateRunId, type WebOpsCtx } from './ops.ts';
+import { opApprove, opDraft, opGate, opPlan, opRun, opResume, opStatus, validateRunId, type WebOpsCtx } from './ops.ts';
 import type { PiHub } from './pi-hub.ts';
 
 const COOKIE_NAME = 'ersi_session';
@@ -194,6 +194,12 @@ export async function createWebServer(opts: WebServerOpts): Promise<{ server: Re
       }
 
       // ---- draft / gate / ops ----
+      if (req.method === 'GET' && segments.length === 3 && segments[0] === 'api' && segments[1] === 'plan') {
+        if (requireAuth() === null) return;
+        const r = await opPlan(segments[2]);
+        sendJson(res, r.status, r.json);
+        return;
+      }
       if (req.method === 'GET' && segments.length === 3 && segments[0] === 'api' && segments[1] === 'draft') {
         if (requireAuth() === null) return;
         const r = await opDraft(segments[2]);
@@ -281,6 +287,28 @@ export async function createWebServer(opts: WebServerOpts): Promise<{ server: Re
         const type = extname(p) === '.html' ? 'text/html; charset=utf-8' : 'text/markdown; charset=utf-8';
         res.writeHead(200, { 'content-type': type });
         createReadStream(p).pipe(res);
+        return;
+      }
+
+      // ---- static（精确白名单映射，无用户输入进入路径拼接） ----
+      const STATIC_FILES: Record<string, string> = {
+        '/': 'index.html',
+        '/chat.js': 'chat.js',
+        '/chat.css': 'chat.css',
+        '/vendor/marked.min.js': join('vendor', 'marked.min.js'),
+        '/vendor/dompurify.min.js': join('vendor', 'dompurify.min.js'),
+      };
+      if (req.method === 'GET' && path in STATIC_FILES) {
+        const staticDir = join(import.meta.dirname, 'static'); // server.ts 在 src/web/
+        const abs = join(staticDir, STATIC_FILES[path]);
+        const type = extname(abs) === '.html' ? 'text/html; charset=utf-8' : extname(abs) === '.css' ? 'text/css; charset=utf-8' : 'text/javascript; charset=utf-8';
+        const stream = createReadStream(abs);
+        stream.on('error', () => {
+          if (!res.headersSent) sendJson(res, 404, { error: 'not found' });
+          else res.end();
+        });
+        res.writeHead(200, { 'content-type': type });
+        stream.pipe(res);
         return;
       }
 

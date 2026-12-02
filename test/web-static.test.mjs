@@ -1,0 +1,83 @@
+// 静态前端：路由、Content-Type、穿越防护、守卫名扫描。
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { newBootSecrets } from '../src/web/auth.ts';
+import { createWebServer } from '../src/web/server.ts';
+
+const repoRoot = resolve(import.meta.dirname, '..');
+const staticDir = join(repoRoot, 'src', 'web', 'static');
+
+const openServers = [];
+test.afterEach(async () => {
+  while (openServers.length > 0) {
+    const s = openServers.pop();
+    await new Promise((r) => s.close(r));
+  }
+});
+
+function fakeHub() {
+  return {
+    ensureChat: async () => ({ prompt: async () => {}, subscribe: () => () => {}, dispose() {} }),
+    prompt: async function* () {
+      yield { seq: 1, kind: 'user', payload: { text: 'x' }, at: '' };
+    },
+    disposeChat: async () => {},
+  };
+}
+
+async function startStaticServer() {
+  const root = mkdtempSync(join(tmpdir(), 'ersi-static-'));
+  const secrets = newBootSecrets();
+  const srv = await createWebServer({ stateRoot: root, secrets, host: '127.0.0.1', port: 0, deps: { hub: fakeHub() } });
+  openServers.push(srv.server);
+  return { srv, secrets };
+}
+
+function walk(dir, out = []) {
+  for (const entry of readdirSync(dir)) {
+    const p = join(dir, entry);
+    if (statSync(p).isDirectory()) walk(p, out);
+    else out.push(p);
+  }
+  return out;
+}
+
+test('static routes: index/chat.js/chat.css/vendor served with correct content-type', async () => {
+  const { srv } = await startStaticServer();
+  const index = await fetch(`${srv.url}/`);
+  assert.equal(index.status, 200);
+  assert.ok(index.headers.get('content-type').includes('text/html'));
+  const html = await index.text();
+  assert.ok(html.includes('ersi'), 'index content');
+  for (const [p, type] of [
+    ['/chat.js', 'text/javascript'],
+    ['/chat.css', 'text/css'],
+    ['/vendor/marked.min.js', 'text/javascript'],
+    ['/vendor/dompurify.min.js', 'text/javascript'],
+  ]) {
+    const r = await fetch(`${srv.url}${p}`);
+    assert.equal(r.status, 200, p);
+    assert.ok(r.headers.get('content-type').includes(type), `${p} content-type`);
+  }
+});
+
+test('static traversal blocked: encoded dot-segments and unknown files → 404', async () => {
+  const { srv } = await startStaticServer();
+  for (const p of ['/vendor/../server.ts', '/..%2f..%2fetc%2fpasswd', '/chat.js.map', '/vendor/evil.js']) {
+    const r = await fetch(`${srv.url}${p}`);
+    assert.equal(r.status, 404, p);
+  }
+});
+
+test('static tree contains no forbidden guard name', () => {
+  const forbidden = new RegExp('Loop' + 'Agent', 'i');
+  const files = walk(staticDir);
+  assert.ok(files.length >= 5, 'static files exist');
+  for (const f of files) {
+    const text = readFileSync(f, 'utf8');
+    assert.ok(!forbidden.test(text), `guard name found in ${f}`);
+  }
+});

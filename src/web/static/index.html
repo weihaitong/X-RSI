@@ -1,0 +1,67 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>E-RSI 操作台</title>
+  <link rel="stylesheet" href="/chat.css">
+</head>
+<body>
+  <div id="login" class="login hidden">
+    <form id="login-form">
+      <h1>E-RSI 操作台</h1>
+      <p class="muted">输入启动 token（ersi web 启动时打印）</p>
+      <input id="token" type="password" autocomplete="off" placeholder="boot token" required>
+      <button type="submit">登录</button>
+      <p id="login-error" class="error hidden"></p>
+    </form>
+  </div>
+
+  <div id="app" class="app hidden">
+    <aside id="sidebar">
+      <div class="sidebar-head">
+        <span class="brand">E-RSI 操作台</span>
+        <button id="new-chat" title="新对话">＋</button>
+      </div>
+      <ul id="session-list"></ul>
+      <button id="show-more" class="link hidden">展开其余会话</button>
+    </aside>
+
+    <main id="main">
+      <div id="timeline"></div>
+      <button id="load-earlier" class="link hidden">加载更早消息</button>
+
+      <div id="actionbar">
+        <input id="run-id" placeholder="run-id（自动取自对话，可改）">
+        <button data-op="status">状态</button>
+        <button data-op="draft">草稿/批准</button>
+        <button data-op="run">执行</button>
+        <button data-op="resume">续跑</button>
+        <button data-op="report">报告</button>
+      </div>
+
+      <div id="composer">
+        <textarea id="input" rows="2" placeholder="说点什么：提计划、改草稿、看状态……"></textarea>
+        <button id="send">发送</button>
+      </div>
+    </main>
+  </div>
+
+  <div id="modal" class="modal hidden">
+    <div class="modal-box">
+      <div class="modal-head">
+        <span id="modal-title"></span>
+        <button id="modal-close">×</button>
+      </div>
+      <div id="modal-body"></div>
+      <div class="modal-actions">
+        <button id="modal-confirm" class="primary">批准冻结</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/vendor/marked.min.js"></script>
+  <script src="/vendor/dompurify.min.js"></script>
+  <script type="module" src="/chat.js"></script>
+</body>
+</html>

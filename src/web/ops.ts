@@ -82,6 +82,28 @@ export async function opApprove(ctx: WebOpsCtx, body: { runId?: string; gate?: s
   }
 }
 
+/** 冻结计划摘要 + plan.json 原文哈希（浏览器 mint run/resume gate 所需）。 */
+export async function opPlan(runId: string): Promise<OpResult> {
+  if (!validateRunId(runId)) return { status: 400, json: { error: 'invalid run-id' } };
+  try {
+    const llmRsi = resolveLlmRsiPath();
+    const plan = readPlan(llmRsi, runId);
+    const planText = readFileSync(join(experimentsDir(llmRsi), runId, 'plan.json'), 'utf8');
+    return {
+      status: 200,
+      json: {
+        runId,
+        mode: plan.mode,
+        payloadHash: sha256Text(planText),
+        candidates: plan.candidates.map((c) => ({ id: c.id, delta: c.delta, pod: c.pod })),
+        window: plan.window,
+      },
+    };
+  } catch (e) {
+    return mapOpsError(e);
+  }
+}
+
 /** run/resume 的 gate 绑定 plan.json 原文哈希。 */
 function planPayloadHash(runId: string): { hash: string } | OpResult {
   try {

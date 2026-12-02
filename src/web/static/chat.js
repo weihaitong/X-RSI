@@ -1,0 +1,381 @@
+// E-RSI Web 操作台前端：chat 时间线 + 工具卡 + 批准流（内容绑定）+ job 进度卡。
+// 无框架无构建：原生 ES module；markdown 用 vendored marked + DOMPurify（XSS 消毒）。
+/* global marked, DOMPurify */
+
+const $ = (sel) => document.querySelector(sel);
+const el = (tag, cls, text) => {
+  const n = document.createElement(tag);
+  if (cls) n.className = cls;
+  if (text !== undefined) n.textContent = text;
+  return n;
+};
+
+const CSRF = 'ersi-web';
+
+async function api(path, { method = 'GET', body } = {}) {
+  const headers = {};
+  if (body !== undefined) {
+    headers['content-type'] = 'application/json';
+    headers['x-requested-with'] = CSRF;
+  }
+  const res = await fetch(path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
+  if (res.status === 401 && !path.includes('/auth/')) {
+    showLogin();
+    throw new Error('unauthorized');
+  }
+  let json = null;
+  try {
+    json = await res.json();
+  } catch {
+    // 非 JSON
+  }
+  return { status: res.status, json };
+}
+
+function md(text) {
+  return DOMPurify.sanitize(marked.parse(text ?? ''));
+}
+
+// ---------------------------------------------------------------- 状态
+
+const state = {
+  chatId: null, // null = 新对话
+  runId: '',
+  draft: null, // {runId, payloadHash}
+  plan: null, // {runId, payloadHash, mode}
+  streaming: false,
+  busy: false,
+};
+
+// ---------------------------------------------------------------- 登录
+
+function showLogin() {
+  $('#login').classList.remove('hidden');
+  $('#app').classList.add('hidden');
+}
+
+$('#login-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const token = $('#token').value;
+  const res = await fetch('/api/auth/login', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ token }),
+  });
+  if (res.status !== 200) {
+    $('#login-error').textContent = 'token 无效';
+    $('#login-error').classList.remove('hidden');
+    return;
+  }
+  $('#login-error').classList.add('hidden');
+  $('#login').classList.add('hidden');
+  $('#app').classList.remove('hidden');
+  await loadSessions();
+});
+
+// ---------------------------------------------------------------- 会话列表
+
+async function loadSessions() {
+  const { status, json } = await api('/api/chat/sessions');
+  if (status !== 200) return;
+  const list = $('#session-list');
+  list.textContent = '';
+  const shown = json.slice(0, 10);
+  for (const c of shown) {
+    const li = el('li', 'session', c.title);
+    li.dataset.chatId = c.chatId;
+    li.addEventListener('click', () => openChat(c.chatId));
+    list.appendChild(li);
+  }
+  if (json.length > 10) {
+    const more = $('#show-more');
+    more.classList.remove('hidden');
+    more.textContent = `展开其余 ${json.length - 10} 个会话`;
+  } else {
+    $('#show-more').classList.add('hidden');
+  }
+}
+
+$('#show-more').addEventListener('click', async () => {
+  const { json } = await api('/api/chat/sessions');
+  const list = $('#session-list');
+  list.textContent = '';
+  for (const c of json) {
+    const li = el('li', 'session', c.title);
+    li.dataset.chatId = c.chatId;
+    li.addEventListener('click', () => openChat(c.chatId));
+    list.appendChild(li);
+  }
+  $('#show-more').classList.add('hidden');
+});
+
+$('#new-chat').addEventListener('click', () => {
+  state.chatId = null;
+  state.cursor = null;
+  $('#timeline').textContent = '';
+  $('#load-earlier').classList.add('hidden');
+});
+
+// ---------------------------------------------------------------- 时间线渲染
+
+const timeline = $('#timeline');
+
+function addBubble(kind, payload, target = timeline) {
+  const div = el('div', `msg ${kind}`);
+  if (kind === 'assistant' && payload.delta && !payload.done) {
+    const last = target.lastElementChild;
+    if (last && last.classList.contains('assistant') && last.dataset.open === '1') {
+      last.querySelector('.body').innerHTML += md(payload.delta);
+      scrollBottom();
+      return;
+    }
+  }
+  const body = el('div', 'body');
+  if (kind === 'user') body.textContent = payload.text;
+  else if (kind === 'assistant') {
+    body.innerHTML = md(payload.delta ?? '');
+    div.dataset.open = payload.done ? '0' : '1';
+  } else if (kind === 'tool') {
+    body.innerHTML = `<span class="tag">工具</span> ${md(`\`${payload.name}\``)}`;
+    div.dataset.open = '0';
+  } else if (kind === 'system') {
+    body.innerHTML = md(`**⚠ ${payload.error ?? ''}**`);
+    div.classList.add('alert');
+    div.dataset.open = '0';
+  }
+  div.appendChild(body);
+  target.appendChild(div);
+  scrollBottom();
+  return div;
+}
+
+function addCard(cls, title, bodyNode) {
+  const card = el('div', `card ${cls}`);
+  card.appendChild(el('div', 'card-head', title));
+  card.appendChild(bodyNode);
+  timeline.appendChild(card);
+  scrollBottom();
+  return card;
+}
+
+function jobCard(runId) {
+  const body = el('div', 'card-body');
+  const card = addCard('job', `执行进度 · ${runId}`, body);
+  body.innerHTML = '<div class="job-line">phase: …</div><pre class="job-log"></pre>';
+  const logEl = body.querySelector('.job-log');
+  void (async () => {
+    try {
+      const res = await fetch(`/api/ops/jobs/${runId}/events`);
+      const reader = res.body.getReader();
+      const dec = new TextDecoder();
+      let buf = '';
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        let idx;
+        while ((idx = buf.indexOf('\n\n')) >= 0) {
+          const frame = buf.slice(0, idx);
+          buf = buf.slice(idx + 2);
+          if (!frame.startsWith('data: ')) continue;
+          const { kind, payload } = JSON.parse(frame.slice(6));
+          if (kind !== 'job') continue;
+          body.querySelector('.job-line').textContent = `phase: ${payload.phase} · round: ${payload.round} · step: ${payload.step}`;
+          if (payload.logTail) {
+            logEl.textContent += payload.logTail;
+            logEl.scrollTop = logEl.scrollHeight;
+          }
+        }
+      }
+    } catch {
+      // 连接中断 → 可重试（v1 简单放弃，状态可经「状态」按钮查询）
+    }
+  })();
+  return card;
+}
+
+function scrollBottom() {
+  $('#main').scrollTop = $('#main').scrollHeight;
+}
+
+// ---------------------------------------------------------------- 发送消息
+
+async function send() {
+  const text = $('#input').value.trim();
+  if (!text || state.streaming) return;
+  state.streaming = true;
+  $('#input').value = '';
+  addBubble('user', { text });
+
+  const res = await fetch('/api/chat/messages', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-requested-with': CSRF },
+    body: JSON.stringify({ chatId: state.chatId ?? undefined, message: text }),
+  });
+  if (!res.ok) {
+    addBubble('system', { error: `请求失败 ${res.status}` });
+    state.streaming = false;
+    return;
+  }
+  const reader = res.body.getReader();
+  const dec = new TextDecoder();
+  let buf = '';
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buf += dec.decode(value, { stream: true });
+    let idx;
+    while ((idx = buf.indexOf('\n\n')) >= 0) {
+      const frame = buf.slice(0, idx);
+      buf = buf.slice(idx + 2);
+      if (!frame.startsWith('data: ')) continue;
+      const { kind, payload } = JSON.parse(frame.slice(6));
+      addBubble(kind, payload);
+      // 从 ersi_plan 工具卡提取 runId 与 workload 线索（自动填 action bar）
+      if (kind === 'tool' && payload.name === 'ersi_plan') {
+        const m = /runId=([A-Za-z0-9._-]+)/.exec(JSON.stringify(payload));
+        if (m) $('#run-id').value = m[1];
+      }
+    }
+  }
+  state.streaming = false;
+  await loadSessions();
+}
+
+$('#send').addEventListener('click', send);
+$('#input').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && !e.shiftKey) {
+    e.preventDefault();
+    void send();
+  }
+});
+
+// ---------------------------------------------------------------- 历史分页
+
+async function openChat(chatId) {
+  state.chatId = chatId;
+  state.cursor = null;
+  $('#timeline').textContent = '';
+  const { json } = await api(`/api/chat/sessions/${chatId}/messages?limit=50`);
+  renderHistory(json);
+  $('#load-earlier').classList.toggle('hidden', !json.hasMore);
+}
+
+function renderHistory(page) {
+  for (const ev of page.events) addBubble(ev.kind, ev.payload);
+  state.cursor = page.nextCursor;
+}
+
+$('#load-earlier').addEventListener('click', async () => {
+  if (!state.chatId || state.cursor === null) return;
+  const { json } = await api(`/api/chat/sessions/${state.chatId}/messages?limit=50&beforeId=${state.cursor}`);
+  const scrollTopBefore = $('#main').scrollTop;
+  const heightBefore = $('#main').scrollHeight;
+  const wrap = el('div', 'history-page');
+  for (const ev of json.events) addBubble(ev.kind, ev.payload, wrap);
+  while (wrap.firstChild) timeline.insertBefore(wrap.firstChild, timeline.firstChild);
+  $('#main').scrollTop = scrollTopBefore + ($('#main').scrollHeight - heightBefore);
+  state.cursor = json.nextCursor;
+  $('#load-earlier').classList.toggle('hidden', !json.hasMore);
+});
+
+// ---------------------------------------------------------------- 操作栏
+
+async function doOp(op) {
+  const runId = $('#run-id').value.trim();
+  if (!runId) {
+    addBubble('system', { error: '先填 run-id' });
+    return;
+  }
+  state.runId = runId;
+  if (state.busy) return;
+  state.busy = true;
+  try {
+    if (op === 'status') {
+      const { status, json } = await api(`/api/ops/status/${runId}`);
+      const body = el('div', 'card-body');
+      body.innerHTML = status === 200 ? md(`\`\`\`json\n${JSON.stringify(json, null, 2)}\n\`\`\``) : md(`**${json?.error ?? status}**`);
+      addCard('status', `状态 · ${runId}`, body);
+    } else if (op === 'draft') {
+      await openDraftModal(runId);
+    } else if (op === 'report') {
+      window.open(`/api/artifacts/${runId}/SUMMARY.md`, '_blank');
+    } else if (op === 'run' || op === 'resume') {
+      const { status, json } = await api(`/api/plan/${runId}`);
+      if (status !== 200) {
+        addBubble('system', { error: json?.error ?? '读取计划失败' });
+        return;
+      }
+      const gate = await api('/api/ops/gate', { method: 'POST', body: { op, runId, payloadHash: json.payloadHash } });
+      if (gate.status !== 200) {
+        addBubble('system', { error: 'gate 换取失败' });
+        return;
+      }
+      const start = await api(`/api/ops/${op}`, { method: 'POST', body: { runId, gate: gate.json.gate } });
+      if (start.status !== 200) {
+        addBubble('system', { error: start.json?.error ?? '启动失败' });
+        return;
+      }
+      addBubble('assistant', { delta: `已发起 ${op}：${runId}` });
+      jobCard(runId);
+    }
+  } finally {
+    state.busy = false;
+  }
+}
+
+document.querySelectorAll('#actionbar button[data-op]').forEach((b) => {
+  b.addEventListener('click', () => void doOp(b.dataset.op));
+});
+
+// ---------------------------------------------------------------- 批准流（内容绑定）
+
+async function openDraftModal(runId) {
+  const { status, json } = await api(`/api/draft/${runId}`);
+  if (status !== 200) {
+    addBubble('system', { error: json?.error ?? '草稿不存在' });
+    return;
+  }
+  state.draft = { runId, payloadHash: json.payloadHash };
+  $('#modal-title').textContent = `草稿批准 · ${runId}`;
+  $('#modal-body').innerHTML = md(json.md || '(empty)');
+  $('#modal-confirm').classList.remove('hidden');
+  $('#modal').classList.remove('hidden');
+}
+
+$('#modal-close').addEventListener('click', () => $('#modal').classList.add('hidden'));
+
+$('#modal-confirm').addEventListener('click', async () => {
+  const d = state.draft;
+  if (!d) return;
+  $('#modal-confirm').disabled = true;
+  try {
+    const gate = await api('/api/ops/gate', { method: 'POST', body: { op: 'approve', runId: d.runId, payloadHash: d.payloadHash } });
+    const res = await api('/api/ops/approve', { method: 'POST', body: { runId: d.runId, gate: gate.json.gate } });
+    if (res.status === 200) {
+      $('#modal').classList.add('hidden');
+      addBubble('assistant', { delta: `已冻结：${res.json.digest} · 模式 ${res.json.mode} · 窗口 ${res.json.window.start}–${res.json.window.end}` });
+      $('#run-id').value = d.runId;
+    } else if (res.status === 409) {
+      // 内容绑定失效：草稿在渲染后被改 → 重取重渲染强制重新确认
+      await openDraftModal(d.runId);
+      addBubble('system', { error: '草稿已变化，请重新确认后再批准' });
+    } else {
+      addBubble('system', { error: res.json?.error ?? `批准失败 ${res.status}` });
+    }
+  } finally {
+    $('#modal-confirm').disabled = false;
+  }
+});
+
+// ---------------------------------------------------------------- 启动
+
+(async () => {
+  const { status } = await api('/api/chat/sessions');
+  if (status === 200) {
+    $('#app').classList.remove('hidden');
+    await loadSessions();
+  } else {
+    showLogin();
+  }
+})();
