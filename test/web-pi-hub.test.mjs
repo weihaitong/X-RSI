@@ -136,28 +136,44 @@ test('tool events projected from SDK tool_execution_start / tool_execution_end',
   assert.equal(done.length, 1, 'done only at agent_settled');
 });
 
-test('empty-run detection: no text + no tools + stopReason=error → visible system error event', async () => {
+test('empty-run detection: no text + no tools + stopReason=error → visible system error event with real cause', async () => {
   const root = mkdtempSync(join(tmpdir(), 'ersi-pihub-5-'));
   const record = [];
   const bindings = fakeBindings(record);
   const hub = createPiHub({ stateRoot: root, user: 'admin', bindings });
   const session = await hub.ensureChat('chat-1');
   session.prompt = async () => {
-    // 模拟真实故障：两次空回复（stopReason=error）后 settle，无文本无工具
-    session.emit({ type: 'message_end', message: { role: 'assistant', content: [], stopReason: 'error' } });
-    session.emit({ type: 'message_end', message: { role: 'assistant', content: [], stopReason: 'error' } });
+    // 模拟真实故障：两次空回复（403 Forbidden）后 settle，无文本无工具
+    const errMsg = '403: {"message":"Forbidden: Antigravity ... Terms of Service"}';
+    session.emit({ type: 'message_end', message: { role: 'assistant', content: [], stopReason: 'error', errorMessage: errMsg, model: 'wizard-local/gemini-4-neon' } });
+    session.emit({ type: 'message_end', message: { role: 'assistant', content: [], stopReason: 'error', errorMessage: errMsg, model: 'wizard-local/gemini-4-neon' } });
     session.emit({ type: 'agent_settled' });
   };
   const events = [];
   for await (const ev of hub.prompt('chat-1', 'hello')) events.push(ev);
   const err = events.find((e) => e.kind === 'system');
   assert.ok(err, 'system error event emitted on empty run');
-  assert.ok(err.payload.error.includes('模型'), 'human-readable explanation');
   assert.ok(err.payload.error.includes('2 次'), 'error count included');
-  assert.ok(err.payload.error.includes('stopReason=error'), 'root cause surfaced');
+  assert.ok(err.payload.error.includes('Forbidden'), 'real cause surfaced (errorMessage snippet)');
+  assert.ok(err.payload.error.includes('wizard-local/gemini-4-neon'), 'model id shown');
+  assert.ok(err.payload.error.includes('ERSI_WEB_MODEL'), 'switch-model guidance included');
   assert.ok(err.payload.retryable === true, 'retry affordance flag');
   const done = events.filter((e) => e.kind === 'assistant' && e.payload.done);
   assert.equal(done.length, 1, 'turn still settles');
+});
+
+test('hub model passthrough: model option reaches session creation', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'ersi-pihub-6-'));
+  const record = [];
+  const hub = createPiHub({ stateRoot: root, user: 'admin', bindings: fakeBindings(record), model: 'wizard-local/gpt-6-luna' });
+  await hub.ensureChat('chat-1');
+  const create = record[0]; // fakeBindings 第一条记录即 createSession 的 opts
+  assert.equal(create.model, 'wizard-local/gpt-6-luna', 'model spec passed to bindings');
+});
+
+test('resolveWebModel: unknown model resolves to null (falls back to default)', async () => {
+  const { resolveWebModel } = await import('../src/web/pi-hub.ts');
+  assert.equal(await resolveWebModel('bogus-provider/definitely-not-a-model'), null);
 });
 
 test('ERSI_CHAT_GUIDE anti-wandering rules: wbterm path known, no playwright scripts, no blind retries', () => {

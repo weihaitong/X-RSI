@@ -3,7 +3,7 @@
 // customTools = jail 读四件套 + ersi_* 注册表——Pi 会话无任何写类内置工具。
 // SDK 调用经 PiHubBindings 注入化（可单测）；生产绑定用 createAgentSession。
 
-import { createAgentSession, DefaultResourceLoader, getAgentDir, SessionManager } from '@earendil-works/pi-coding-agent';
+import { createAgentSession, DefaultResourceLoader, getAgentDir, ModelRuntime, resolveCliModel, SessionManager } from '@earendil-works/pi-coding-agent';
 import { dirname, join, resolve } from 'node:path';
 import { appendChatEvent, type WebChatEvent } from './history.ts';
 import { ersiToolRegistry } from './tools.ts';
@@ -18,8 +18,18 @@ export type PiSessionLike = {
 };
 
 export type PiHubBindings = {
-  createSession(opts: { cwd: string; sessionDir: string; customTools: unknown[]; tools: string[] }): Promise<PiSessionLike>;
+  createSession(opts: { cwd: string; sessionDir: string; customTools: unknown[]; tools: string[]; model?: string }): Promise<PiSessionLike>;
 };
+
+/** 解析模型规格（"provider/model" 或 "model"）→ SDK Model；未知/解析失败 → null（回退默认）。 */
+export async function resolveWebModel(spec: string) {
+  const agentDir = getAgentDir();
+  const modelRuntime = await ModelRuntime.create({ authPath: join(agentDir, 'auth.json'), modelsPath: join(agentDir, 'models.json') });
+  const parts = spec.split('/');
+  const [cliProvider, cliModel] = parts.length > 1 ? [parts[0], parts.slice(1).join('/')] : [undefined, spec];
+  const result = resolveCliModel({ cliProvider, cliModel, modelRuntime });
+  return result.model ?? null;
+}
 
 /** 聊天大脑的操作指引：专属工具优先、人在环登录流、人工门底线（追加到默认 system prompt）。 */
 export const ERSI_CHAT_GUIDE = `## DreamGrad 操作指引（E-RSI 推理引擎自优化闭环）
@@ -46,12 +56,15 @@ export function defaultPiHubBindings(): PiHubBindings {
         appendSystemPromptOverride: (base) => [...base, ERSI_CHAT_GUIDE],
       });
       await resourceLoader.reload();
+      // ERSI_WEB_MODEL 覆盖模型（如 gemini 通道被封时切换）；解析失败 → 回退 Pi 默认模型
+      const model = opts.model ? await resolveWebModel(opts.model) : undefined;
       const { session } = await createAgentSession({
         cwd: opts.cwd,
         sessionManager,
         resourceLoader,
         customTools: opts.customTools as never[],
         tools: opts.tools, // 全能力 Agent：内置工具全开 + ersi_*（模式匹配）启用
+        ...(model ? { model: model as never } : {}),
       });
       return session as unknown as PiSessionLike;
     },
@@ -68,8 +81,8 @@ type ChatState = {
   done: boolean;
   /** 串行化落盘（保证调用序 = 文件序 = seq 序） */
   enqueueChain: Promise<void>;
-  /** 本轮统计：文本量/工具数/错误次数（settle 时空轮检测用） */
-  turn: { text: number; tools: number; errors: number };
+  /** 本轮统计：文本量/工具数/错误次数/首个错误原因/模型（settle 时空轮检测用） */
+  turn: { text: number; tools: number; errors: number; firstError: string; modelId: string };
 };
 
 export type PiHub = {
@@ -126,14 +139,14 @@ function project(event: unknown, toolNames: Map<string, string>): WebChatEvent |
   return null;
 }
 
-export function createPiHub(opts: { stateRoot: string; user: string; bindings: PiHubBindings }): PiHub {
-  const { stateRoot, user, bindings } = opts;
+export function createPiHub(opts: { stateRoot: string; user: string; bindings: PiHubBindings; model?: string }): PiHub {
+  const { stateRoot, user, bindings, model } = opts;
   const chats = new Map<string, ChatState>();
 
   function chatState(chatId: string): ChatState {
     let st = chats.get(chatId);
     if (!st) {
-      st = { session: null, buffer: [], waiters: [], done: false, enqueueChain: Promise.resolve(), turn: { text: 0, tools: 0, errors: 0 } };
+      st = { session: null, buffer: [], waiters: [], done: false, enqueueChain: Promise.resolve(), turn: { text: 0, tools: 0, errors: 0, firstError: '', modelId: '' } };
       chats.set(chatId, st);
     }
     return st;
@@ -169,6 +182,7 @@ export function createPiHub(opts: { stateRoot: string; user: string; bindings: P
         sessionDir,
         customTools,
         tools: FULL_AGENT_TOOLS,
+        ...(model ? { model } : {}),
       });
       const toolNames = new Map<string, string>();
       session.subscribe((event) => {
@@ -177,24 +191,35 @@ export function createPiHub(opts: { stateRoot: string; user: string; bindings: P
           toolName?: string;
           toolCallId?: string;
           assistantMessageEvent?: { type?: string; delta?: string };
-          message?: { stopReason?: string };
+          message?: { stopReason?: string; errorMessage?: string; model?: string };
         };
         if (raw.type === 'tool_execution_start' && raw.toolName && raw.toolCallId) toolNames.set(raw.toolCallId, raw.toolName);
-        // 本轮统计：文本量 / 工具数 / 错误次数
+        // 本轮统计：文本量 / 工具数 / 错误次数 / 首个错误原因 / 模型
         if (raw.type === 'message_update' && raw.assistantMessageEvent?.type === 'text_delta') {
           st.turn.text += raw.assistantMessageEvent.delta?.length ?? 0;
         }
         if (raw.type === 'tool_execution_start') st.turn.tools += 1;
-        if (raw.type === 'message_end' && raw.message?.stopReason === 'error') st.turn.errors += 1;
-        // 空轮检测：settle 时无任何文本与工具 → 模型服务异常/空回复，必须让用户可见
+        if (raw.type === 'message_end') {
+          if (raw.message?.stopReason === 'error') st.turn.errors += 1;
+          if (!st.turn.firstError && raw.message?.errorMessage) st.turn.firstError = raw.message.errorMessage.slice(0, 300);
+          if (!st.turn.modelId && raw.message?.model) st.turn.modelId = raw.message.model;
+        }
+        // 空轮检测：settle 时无任何文本与工具 → 模型服务异常/空回复，必须让用户可见（含真实原因）
         if (raw.type === 'agent_settled' && st.turn.text === 0 && st.turn.tools === 0) {
+          const modelInfo = st.turn.modelId ? `模型 ${st.turn.modelId}` : '模型';
+          const cause = st.turn.firstError ? `原因：${st.turn.firstError}` : '原因未知（模型返回为空）';
           const reason = st.turn.errors > 0
-            ? `模型服务异常（${st.turn.errors} 次请求 stopReason=error，模型返回为空）`
-            : '模型返回为空（无文本无工具调用）';
+            ? `${modelInfo} ${st.turn.errors} 次请求失败（stopReason=error）`
+            : `${modelInfo} 返回为空（无文本无工具调用）`;
           enqueue(st, chatId, {
             seq: 0,
             kind: 'system',
-            payload: { error: `模型本轮未产生任何输出：${reason}。请稍后重试（下方「重试」按钮可原样重发）。`, retryable: true },
+            payload: {
+              error:
+                `模型本轮未产生任何输出：${reason}。\n${cause}\n` +
+                `请稍后重试（下方「重试」按钮可原样重发），或换模型后重启：ERSI_WEB_MODEL="provider/model" dreamgrad web`,
+              retryable: true,
+            },
             at: new Date().toISOString(),
           }, false);
         }
@@ -213,7 +238,7 @@ export function createPiHub(opts: { stateRoot: string; user: string; bindings: P
     const session = await ensureChat(chatId);
     st.done = false;
     st.buffer.length = 0;
-    st.turn = { text: 0, tools: 0, errors: 0 };
+    st.turn = { text: 0, tools: 0, errors: 0, firstError: '', modelId: '' };
     const userSeq = await appendChatEvent(stateRoot, chatId, user, { kind: 'user', payload: { text } });
     yield { seq: userSeq, kind: 'user', payload: { text }, at: new Date().toISOString() };
 

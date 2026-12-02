@@ -39,7 +39,8 @@ export async function launchWeb(opts: LaunchWebOpts): Promise<LaunchWebResult> {
   const boot = newBootSecrets();
   const secrets: BootSecrets = configured ? { ...boot, token: configured } : boot;
 
-  const hub = createPiHub({ stateRoot, user: 'admin', bindings: defaultPiHubBindings() });
+  const model = process.env.ERSI_WEB_MODEL; // 模型覆盖：如 gemini 通道被封时 ERSI_WEB_MODEL="wizard-local/gpt-6-luna"
+  const hub = createPiHub({ stateRoot, user: 'admin', bindings: defaultPiHubBindings(), ...(model ? { model } : {}) });
   const srv = await createWebServer({ stateRoot, secrets, host, port: opts.port ?? DEFAULT_WEB_PORT, deps: { hub } });
   await reattachJobs(stateRoot);
 
