@@ -200,6 +200,20 @@ export async function createWebServer(opts: WebServerOpts): Promise<{ server: Re
         res.end();
         return;
       }
+      if (req.method === 'POST' && path === '/api/chat/pause') {
+        const user = requireMutationGuard();
+        if (user === null) return;
+        const body = await readBody(req);
+        const chatId = typeof body?.chatId === 'string' ? body.chatId : '';
+        if (!/^[A-Za-z0-9._-]{1,64}$/.test(chatId)) {
+          sendJson(res, 400, { error: 'invalid chat-id' });
+          return;
+        }
+        // 幂等：忙态暂停返回 true；空闲/未知会话返回 false，不报错
+        const paused = await deps.hub.pauseChat(chatId);
+        sendJson(res, 200, { paused });
+        return;
+      }
       if (req.method === 'GET' && segments.length === 5 && segments[0] === 'api' && segments[1] === 'chat' && segments[2] === 'sessions' && segments[4] === 'messages') {
         const user = requireAuth();
         if (user === null) return;

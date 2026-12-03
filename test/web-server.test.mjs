@@ -39,6 +39,7 @@ function fakeHub() {
       yield { seq: 2, kind: 'assistant', payload: { delta: 'ok' }, at: '2026-12-02T00:00:01Z' };
       yield { seq: 3, kind: 'assistant', payload: { delta: '', done: true }, at: '2026-12-02T00:00:02Z' };
     },
+    pauseChat: async () => false,
     disposeChat: async () => {},
   };
 }
@@ -67,7 +68,7 @@ async function startServer({ now } = {}) {
   if (now) deps.now = now;
   const srv = await createWebServer({ stateRoot: root, secrets, host: '127.0.0.1', port: 0, deps });
   openServers.push(srv.server);
-  return { srv, root, llmRoot, secrets, spawnLog, spawned, url: srv.url };
+  return { srv, root, llmRoot, secrets, spawnLog, spawned, url: srv.url, deps };
 }
 
 async function req(url, { method = 'GET', body, cookie, csrf = true, headers = {} } = {}) {
@@ -303,6 +304,40 @@ test('jobs SSE: emits phase frame and closes on terminal', async () => {
   assert.equal(frames[0].v, 1);
   assert.equal(frames[0].kind, 'job');
   assert.equal(frames[0].payload.phase, 'completed');
+});
+
+test('POST /api/chat/pause: busy chat → hub.pauseChat called, 200 {paused:true}', async () => {
+  const ctx = await startServer();
+  const login = await req(`${ctx.srv.url}/api/auth/login`, { method: 'POST', body: { token: ctx.secrets.token }, csrf: false });
+  const cookie = cookieValue(login.cookies);
+  const calls = [];
+  ctx.deps.hub.pauseChat = async (chatId) => {
+    calls.push(chatId);
+    return true;
+  };
+  const r = await req(`${ctx.srv.url}/api/chat/pause`, { method: 'POST', body: { chatId: 'c1' }, cookie });
+  assert.equal(r.status, 200);
+  assert.equal(r.json.paused, true);
+  assert.deepEqual(calls, ['c1'], 'hub.pauseChat called with chatId');
+});
+
+test('POST /api/chat/pause: idle/unknown chat → 200 {paused:false}, never 500', async () => {
+  const ctx = await startServer();
+  const login = await req(`${ctx.srv.url}/api/auth/login`, { method: 'POST', body: { token: ctx.secrets.token }, csrf: false });
+  const cookie = cookieValue(login.cookies);
+  const r = await req(`${ctx.srv.url}/api/chat/pause`, { method: 'POST', body: { chatId: 'nope' }, cookie });
+  assert.equal(r.status, 200);
+  assert.equal(r.json.paused, false);
+});
+
+test('POST /api/chat/pause: invalid chat-id → 400; unauthenticated → 401', async () => {
+  const ctx = await startServer();
+  const login = await req(`${ctx.srv.url}/api/auth/login`, { method: 'POST', body: { token: ctx.secrets.token }, csrf: false });
+  const cookie = cookieValue(login.cookies);
+  const bad = await req(`${ctx.srv.url}/api/chat/pause`, { method: 'POST', body: { chatId: 'bad id!' }, cookie });
+  assert.equal(bad.status, 400);
+  const noAuth = await req(`${ctx.srv.url}/api/chat/pause`, { method: 'POST', body: { chatId: 'c1' } });
+  assert.equal(noAuth.status, 401);
 });
 
 test('open mode (loopback no-token): APIs reachable without cookie; CSRF/Origin guards kept', async () => {
