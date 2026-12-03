@@ -40,6 +40,9 @@ function fakeBindings(record) {
           disposed = true;
         },
         isStreaming: false,
+        abort: async () => {
+          record.push({ abort: true });
+        },
         emit(ev) {
           if (listener) listener(ev);
         },
@@ -187,6 +190,63 @@ test('already-processing rejection: raw SDK error translated to friendly Chinese
   assert.ok(err.payload.error.includes('会话'), 'friendly Chinese message');
   assert.ok(!err.payload.error.includes('streamingBehavior'), 'raw SDK error not leaked to user');
   assert.equal(err.payload.retryable, true, 'retry affordance');
+});
+
+test('pauseChat: busy session → abort called, queue note, done carries paused flag', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'ersi-pihub-pause-'));
+  const record = [];
+  const hub = createPiHub({ stateRoot: root, user: 'admin', bindings: fakeBindings(record) });
+  const session = await hub.ensureChat('chat-1');
+  session.isStreaming = true;
+  session.prompt = async () => {}; // 不发事件：由测试手动控制收尾
+  const gen = hub.prompt('chat-1', 'hello');
+  await gen.next(); // 用户事件
+  assert.equal(await hub.pauseChat('chat-1'), true);
+  session.emit({ type: 'agent_settled' });
+  const events = [];
+  for await (const ev of gen) events.push(ev);
+  assert.ok(record.some((r) => r && r.abort === true), 'session.abort called');
+  const note = events.find((e) => e.kind === 'system' && e.payload.note);
+  assert.ok(note, 'queue note emitted');
+  assert.ok(note.payload.note.includes('已暂停'), 'note wording');
+  const done = events.find((e) => e.kind === 'assistant' && e.payload.done);
+  assert.equal(done.payload.paused, true, 'done carries paused flag');
+});
+
+test('pauseChat: idle session → false, no abort', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'ersi-pihub-pause-idle-'));
+  const record = [];
+  const hub = createPiHub({ stateRoot: root, user: 'admin', bindings: fakeBindings(record) });
+  await hub.ensureChat('chat-1'); // isStreaming=false
+  assert.equal(await hub.pauseChat('chat-1'), false);
+  assert.ok(!record.some((r) => r && r.abort === true), 'abort not called');
+  assert.equal(await hub.pauseChat('chat-99'), false, 'unknown chat → false');
+});
+
+test('next prompt resets the paused flag: done carries paused=false', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'ersi-pihub-pause-reset-'));
+  const record = [];
+  const hub = createPiHub({ stateRoot: root, user: 'admin', bindings: fakeBindings(record) });
+  const session = await hub.ensureChat('chat-1');
+  // 第一轮：忙态 → 暂停
+  session.isStreaming = true;
+  session.prompt = async () => {};
+  let gen = hub.prompt('chat-1', 'first');
+  await gen.next();
+  assert.equal(await hub.pauseChat('chat-1'), true);
+  session.emit({ type: 'agent_settled' });
+  const ev1 = [];
+  for await (const ev of gen) ev1.push(ev);
+  assert.equal(ev1.find((e) => e.kind === 'assistant' && e.payload.done).payload.paused, true);
+  // 第二轮：空闲，手动发事件
+  session.isStreaming = false;
+  session.prompt = async () => {
+    session.emit({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'ok' } });
+    session.emit({ type: 'agent_settled' });
+  };
+  const ev2 = [];
+  for await (const ev of hub.prompt('chat-1', 'second')) ev2.push(ev);
+  assert.equal(ev2.find((e) => e.kind === 'assistant' && e.payload.done).payload.paused, false, 'paused flag reset for next turn');
 });
 
 test('empty-run detection: no text + no tools + stopReason=error → visible system error event with real cause', async () => {

@@ -16,6 +16,7 @@ export type PiSessionLike = {
   subscribe(fn: (e: unknown) => void): () => void;
   dispose(): void;
   isStreaming: boolean;
+  abort(): Promise<void>;
 };
 
 export type PiHubBindings = {
@@ -86,16 +87,19 @@ type ChatState = {
   enqueueChain: Promise<void>;
   /** 本轮统计：文本量/工具数/错误次数/首个错误原因/模型/token 用量（settle 时空轮检测与用量行用） */
   turn: { text: number; tools: number; errors: number; firstError: string; modelId: string; tokens: number };
+  /** 本轮是否被用户暂停（pauseChat 置位，下一次 prompt 复位，随 done 事件下发） */
+  pausedThisTurn: boolean;
 };
 
 export type PiHub = {
   ensureChat(chatId: string): Promise<PiSessionLike>;
   prompt(chatId: string, text: string): AsyncIterable<WebChatEvent>;
+  pauseChat(chatId: string): Promise<boolean>;
   disposeChat(chatId: string): Promise<void>;
 };
 
 /** SDK 事件 → 聊天事件投影；不识别的事件返回 null（前端忽略未知 kind 的扩展性原则）。 */
-function project(event: unknown, toolNames: Map<string, string>, turnTokens: number): WebChatEvent | null {
+function project(event: unknown, toolNames: Map<string, string>, turnTokens: number, paused: boolean): WebChatEvent | null {
   const e = event as {
     type: string;
     assistantMessageEvent?: { type: string; delta?: string };
@@ -138,7 +142,7 @@ function project(event: unknown, toolNames: Map<string, string>, turnTokens: num
   // 完成标记 = agent_settled（整个 agent run 结束）；turn_end 每轮（含工具轮）都会发，不能当完成；
   // done 事件携带本轮 token 总量（message_end usage 求和），前端据此渲染「用量 N tok」行
   if (e.type === 'agent_settled') {
-    return { seq: 0, kind: 'assistant', payload: { delta: '', done: true, tokens: turnTokens }, at };
+    return { seq: 0, kind: 'assistant', payload: { delta: '', done: true, tokens: turnTokens, paused: paused === true }, at };
   }
   return null;
 }
@@ -150,7 +154,7 @@ export function createPiHub(opts: { stateRoot: string; user: string; bindings: P
   function chatState(chatId: string): ChatState {
     let st = chats.get(chatId);
     if (!st) {
-      st = { session: null, buffer: [], waiters: [], done: false, enqueueChain: Promise.resolve(), turn: { text: 0, tools: 0, errors: 0, firstError: '', modelId: '', tokens: 0 } };
+      st = { session: null, buffer: [], waiters: [], done: false, enqueueChain: Promise.resolve(), turn: { text: 0, tools: 0, errors: 0, firstError: '', modelId: '', tokens: 0 }, pausedThisTurn: false };
       chats.set(chatId, st);
     }
     return st;
@@ -231,7 +235,7 @@ export function createPiHub(opts: { stateRoot: string; user: string; bindings: P
             at: new Date().toISOString(),
           }, false);
         }
-        const projected = project(event, toolNames, st.turn.tokens);
+        const projected = project(event, toolNames, st.turn.tokens, st.pausedThisTurn);
         if (!projected) return;
         const isDone = projected.kind === 'assistant' && (projected.payload as { done?: boolean }).done === true;
         enqueue(st, chatId, projected, isDone);
@@ -247,6 +251,7 @@ export function createPiHub(opts: { stateRoot: string; user: string; bindings: P
     st.done = false;
     st.buffer.length = 0;
     st.turn = { text: 0, tools: 0, errors: 0, firstError: '', modelId: '', tokens: 0 };
+    st.pausedThisTurn = false;
     const userSeq = await appendChatEvent(stateRoot, chatId, user, { kind: 'user', payload: { text } });
     yield { seq: userSeq, kind: 'user', payload: { text }, at: new Date().toISOString() };
 
@@ -307,5 +312,15 @@ export function createPiHub(opts: { stateRoot: string; user: string; bindings: P
     st.session = null;
   }
 
-  return { ensureChat, prompt, disposeChat };
+  /** 暂停当前轮：忙态才生效（abort 中止本轮）；置 paused 标志并提示用户可发新消息继续。空闲/无会话幂等返回 false。 */
+  async function pauseChat(chatId: string): Promise<boolean> {
+    const st = chatState(chatId);
+    if (!st.session || st.session.isStreaming !== true) return false;
+    st.pausedThisTurn = true;
+    enqueue(st, chatId, { seq: 0, kind: 'system', payload: { note: '本轮已暂停，可输入新消息继续。' }, at: new Date().toISOString() }, false);
+    await st.session.abort();
+    return true;
+  }
+
+  return { ensureChat, prompt, pauseChat, disposeChat };
 }
