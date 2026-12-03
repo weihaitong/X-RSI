@@ -214,7 +214,8 @@ export function createPiHub(opts: { stateRoot: string; user: string; bindings: P
           st.turn.tokens += raw.message?.usage?.totalTokens ?? 0;
         }
         // 空轮检测：settle 时无任何文本与工具 → 模型服务异常/空回复，必须让用户可见（含真实原因）
-        if (raw.type === 'agent_settled' && st.turn.text === 0 && st.turn.tools === 0) {
+        // 暂停的中止轮同样零输出，属预期行为，不报模型失败
+        if (raw.type === 'agent_settled' && st.turn.text === 0 && st.turn.tools === 0 && !st.pausedThisTurn) {
           const modelInfo = st.turn.modelId ? `模型 ${st.turn.modelId}` : '模型';
           const cause = st.turn.firstError ? `原因：${st.turn.firstError}` : '原因未知（模型返回为空）';
           const reason = st.turn.errors > 0

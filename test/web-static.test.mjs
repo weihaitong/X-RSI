@@ -379,6 +379,8 @@ test('pause control: send button swaps to ⏸ while streaming, posts to /api/cha
   assert.ok(js.includes('⏸'), 'pause glyph on button');
   assert.ok(js.includes("'暂停'"), 'pause button title');
   assert.ok(js.includes('#send'), 'send button reused for pause control');
+  assert.ok(js.includes('state.streamingChatId ?? state.chatId'), 'pause targets the streaming chat, not the browsed one');
+  assert.ok(js.includes('paused === false'), 'idempotent false response handled with feedback');
   const css = readFileSync(join(staticDir, 'chat.css'), 'utf8');
   assert.ok(css.includes('#send.pause'), 'pause state styled');
 });

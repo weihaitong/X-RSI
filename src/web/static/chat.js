@@ -923,15 +923,22 @@ async function maybeOpenUrl(text) {
 
 /** 暂停本轮：POST /api/chat/pause；成功后 done 事件（paused:true）经现有 SSE 流到达并收尾。 */
 async function pauseChat() {
+  // 流式中的会话以 streamingChatId 为准（换会话浏览时 state.chatId 可能已指向别的会话）
+  const chatId = state.streamingChatId ?? state.chatId;
+  if (!chatId) return; // 新会话首帧未到：忽略本次点击
   try {
     const res = await fetch('/api/chat/pause', {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'x-requested-with': CSRF },
-      body: JSON.stringify({ chatId: state.chatId ?? undefined }),
+      body: JSON.stringify({ chatId }),
     });
     if (!res.ok) {
       addBubble('system', { error: `暂停失败 ${res.status}` });
       return;
+    }
+    const { paused } = await res.json();
+    if (paused === false && state.streaming) {
+      addBubble('system', { note: '本轮已结束，无需暂停。' });
     }
   } catch {
     addBubble('system', { error: '暂停请求失败（网络）' });

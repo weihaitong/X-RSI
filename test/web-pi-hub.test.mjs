@@ -249,6 +249,27 @@ test('next prompt resets the paused flag: done carries paused=false', async () =
   assert.equal(ev2.find((e) => e.kind === 'assistant' && e.payload.done).payload.paused, false, 'paused flag reset for next turn');
 });
 
+test('pause during zero-output turn: no false model-failure error, only note + done', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'ersi-pihub-pause-zero-'));
+  const record = [];
+  const hub = createPiHub({ stateRoot: root, user: 'admin', bindings: fakeBindings(record) });
+  const session = await hub.ensureChat('chat-1');
+  session.isStreaming = true;
+  session.prompt = async () => {}; // 零输出：不发任何事件
+  const gen = hub.prompt('chat-1', 'hello');
+  await gen.next();
+  assert.equal(await hub.pauseChat('chat-1'), true);
+  session.emit({ type: 'agent_settled' });
+  const events = [];
+  for await (const ev of gen) events.push(ev);
+  const err = events.find((e) => e.kind === 'system' && e.payload.error);
+  assert.equal(err, undefined, 'paused zero-output turn must not emit model-failure error');
+  const note = events.find((e) => e.kind === 'system' && e.payload.note);
+  assert.ok(note && note.payload.note.includes('已暂停'), 'pause note emitted');
+  const done = events.find((e) => e.kind === 'assistant' && e.payload.done);
+  assert.equal(done.payload.paused, true, 'done carries paused flag');
+});
+
 test('empty-run detection: no text + no tools + stopReason=error → visible system error event with real cause', async () => {
   const root = mkdtempSync(join(tmpdir(), 'ersi-pihub-5-'));
   const record = [];
