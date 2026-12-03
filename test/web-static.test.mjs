@@ -440,3 +440,17 @@ test('session list: expand toggle collapses back; menu trigger visible at rest',
   assert.ok(/.session-more\s*\{[^}]*opacity:\s*0\.4[0-9]/.test(css), 'menu trigger dimmed but visible at rest');
   assert.ok(css.includes('.session:hover .session-more'), 'full opacity on row hover');
 });
+
+test('sidebar: draggable width (160-480 persisted) + hide/show toggle persisted', () => {
+  const js = readFileSync(join(staticDir, 'chat.js'), 'utf8');
+  const html = readFileSync(join(staticDir, 'index.html'), 'utf8');
+  const css = readFileSync(join(staticDir, 'chat.css'), 'utf8');
+  assert.ok(html.includes('id="sidebar-resizer"') && html.includes('id="toggle-sidebar"') && html.includes('id="show-sidebar"'), 'resizer + toggle buttons in layout');
+  assert.ok(html.includes('隐藏历史栏') && html.includes('显示历史栏'), 'toggle button titles');
+  assert.ok(js.includes('pointerdown') && js.includes('pointermove') && js.includes('pointerup'), 'drag handlers');
+  assert.ok(js.includes('SIDEBAR_MIN = 160') && js.includes('SIDEBAR_MAX = 480'), 'width clamp range');
+  assert.ok(js.includes("localStorage.getItem('ersi.sidebarWidth')") && js.includes("localStorage.getItem('ersi.sidebarHidden')"), 'width + hidden state persisted');
+  assert.ok(js.includes('setSidebarHidden('), 'hide/show helper');
+  assert.ok(css.includes('cursor: col-resize'), 'resizer affordance');
+  assert.ok(css.includes('body.dragging'), 'text selection disabled while dragging');
+});

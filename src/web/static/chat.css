@@ -76,6 +76,30 @@ body {
   border-bottom: 1px solid var(--border);
 }
 .sidebar-head #new-chat { margin-left: auto; }
+/* 侧栏拖动分隔条：hover/拖动中高亮提示 */
+#sidebar-resizer {
+  width: 5px;
+  flex-shrink: 0;
+  cursor: col-resize;
+}
+#sidebar-resizer:hover, #sidebar-resizer.dragging { background: var(--accent-soft); }
+body.dragging { user-select: none; cursor: col-resize; }
+/* 侧栏隐藏后的恢复按钮：左上角浮动 */
+#show-sidebar {
+  position: fixed;
+  top: 10px;
+  left: 10px;
+  z-index: 60;
+  width: 32px;
+  height: 32px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel);
+  color: var(--text);
+  cursor: pointer;
+  box-shadow: var(--shadow);
+  font-size: 15px;
+}
 .brand-logo { width: 22px; height: 22px; border-radius: 6px; }
 .brand { font-weight: 700; font-size: 15px; letter-spacing: -0.3px; }
 .vision.small { font-size: 11px; color: var(--muted); padding: 8px 12px 0; line-height: 1.5; }

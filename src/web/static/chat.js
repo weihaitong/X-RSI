@@ -65,6 +65,49 @@ function setStreaming(on) {
   if (!on) finishTurn();
 }
 
+// ---------------------------------------------------------------- 侧栏宽度与显隐
+// 拖动分隔条改宽（160–480px 夹紧）；« 隐藏 / ☰ 恢复（恢复上次宽度）；
+// 宽度与隐藏态记 localStorage，刷新保持。
+
+const SIDEBAR_MIN = 160;
+const SIDEBAR_MAX = 480;
+
+function setSidebarHidden(on) {
+  $('#sidebar').classList.toggle('hidden', on);
+  $('#show-sidebar').classList.toggle('hidden', !on);
+  localStorage.setItem('ersi.sidebarHidden', on ? '1' : '0');
+}
+
+function loadSidebarPrefs() {
+  const w = Number(localStorage.getItem('ersi.sidebarWidth'));
+  if (Number.isFinite(w) && w > 0) {
+    $('#sidebar').style.width = `${Math.min(SIDEBAR_MAX, Math.max(SIDEBAR_MIN, w))}px`;
+  }
+  if (localStorage.getItem('ersi.sidebarHidden') === '1') setSidebarHidden(true);
+}
+
+$('#toggle-sidebar').addEventListener('click', () => setSidebarHidden(true));
+$('#show-sidebar').addEventListener('click', () => setSidebarHidden(false));
+
+let draggingSidebar = false;
+$('#sidebar-resizer').addEventListener('pointerdown', () => {
+  draggingSidebar = true;
+  document.body.classList.add('dragging');
+  $('#sidebar-resizer').classList.add('dragging');
+});
+document.addEventListener('pointermove', (e) => {
+  if (!draggingSidebar) return;
+  const w = Math.min(SIDEBAR_MAX, Math.max(SIDEBAR_MIN, e.clientX));
+  $('#sidebar').style.width = `${w}px`;
+  localStorage.setItem('ersi.sidebarWidth', String(w));
+});
+document.addEventListener('pointerup', () => {
+  if (!draggingSidebar) return;
+  draggingSidebar = false;
+  document.body.classList.remove('dragging');
+  $('#sidebar-resizer').classList.remove('dragging');
+});
+
 // ---------------------------------------------------------------- 登录
 
 function showLogin() {
@@ -1106,6 +1149,7 @@ $('#modal-confirm').addEventListener('click', async () => {
 // ---------------------------------------------------------------- 启动
 
 (async () => {
+  loadSidebarPrefs();
   const { status } = await api('/api/chat/sessions');
   if (status === 200) {
     $('#app').classList.remove('hidden');

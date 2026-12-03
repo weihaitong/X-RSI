@@ -21,10 +21,12 @@
   </div>
 
   <div id="app" class="app hidden">
+    <button id="show-sidebar" class="hidden" title="显示历史栏">☰</button>
     <aside id="sidebar">
       <div class="sidebar-head">
         <img class="brand-logo" src="/logo.png" alt="">
         <span class="brand">Dream<span class="grad">Grad</span></span>
+        <button id="toggle-sidebar" title="隐藏历史栏">«</button>
         <button id="new-chat" title="新对话">＋</button>
       </div>
       <p class="vision small">梦想不是一步到位的，而是沿着梯度，一步一步走向它</p>
@@ -34,6 +36,7 @@
         <button id="show-more" class="link hidden">展开其余会话</button>
       </details>
     </aside>
+    <div id="sidebar-resizer"></div>
 
     <main id="main">
       <div id="timeline-wrap">
