@@ -546,6 +546,8 @@ body.dragging { user-select: none; cursor: col-resize; }
   pointer-events: none;
 }
 #send svg { width: 22px; height: 22px; }
+/* 暂停态：流式中发送按钮换成 ⏸，维持圆形釉色主视觉 */
+#send.pause { font-size: 20px; line-height: 1; }
 #send:hover:not(:disabled) {
   background: #89AEAA; /* 釉色加深 */
   box-shadow: 0 0 0 3px rgba(156, 191, 186, 0.35), 0 2px 10px rgba(44, 84, 80, 0.25); /* 浅青光晕 */

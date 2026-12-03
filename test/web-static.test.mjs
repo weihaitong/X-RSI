@@ -373,6 +373,23 @@ test('harness process display: auto-open while running, auto-collapse to 本轮�
   assert.ok(css.includes('.tool-group:not([open]) .expand-all'), 'expand-all link only visible when open');
 });
 
+test('pause control: send button swaps to ⏸ while streaming, posts to /api/chat/pause', () => {
+  const js = readFileSync(join(staticDir, 'chat.js'), 'utf8');
+  assert.ok(js.includes('/api/chat/pause'), 'pause endpoint referenced');
+  assert.ok(js.includes('⏸'), 'pause glyph on button');
+  assert.ok(js.includes("'暂停'"), 'pause button title');
+  assert.ok(js.includes('#send'), 'send button reused for pause control');
+  const css = readFileSync(join(staticDir, 'chat.css'), 'utf8');
+  assert.ok(css.includes('#send.pause'), 'pause state styled');
+});
+
+test('paused turn footer: 「已暂停 · 用时 X」 from done payload.paused', () => {
+  const js = readFileSync(join(staticDir, 'chat.js'), 'utf8');
+  assert.ok(js.includes('已暂停 · 用时'), 'paused footer label');
+  assert.ok(js.includes('payload.paused'), 'paused read from done payload');
+  assert.ok(js.includes('本轮结束 · 用时'), 'normal footer kept');
+});
+
 test('usage line: 用量 N tok · HH:MM rendered at bottom of final answer, from done payload tokens', () => {
   const js = readFileSync(join(staticDir, 'chat.js'), 'utf8');
   assert.ok(js.includes('用量'), 'usage label');

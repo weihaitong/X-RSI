@@ -49,9 +49,17 @@ const state = {
   busy: false,
 };
 
-/** 发送按钮可用性 = 非运行中 且 输入非空（空输入时釉色很淡、不可点）。 */
+/** 发送按钮可用性：流式中恒可点（作为暂停按钮）；空闲时需输入非空（空输入时釉色很淡、不可点）。 */
 function updateSendState() {
-  $('#send').disabled = state.streaming || $('#input').value.trim() === '';
+  $('#send').disabled = state.streaming ? false : $('#input').value.trim() === '';
+}
+
+/** 发送/暂停按钮形态：流式中显示 ⏸（点击暂停本轮），空闲恢复发送图标。 */
+const sendSvg = $('#send').innerHTML;
+function renderSendButton() {
+  $('#send').classList.toggle('pause', state.streaming);
+  $('#send').title = state.streaming ? '暂停' : '发送';
+  $('#send').innerHTML = state.streaming ? '⏸' : sendSvg;
 }
 
 /** 运行中状态：锁输入框、行内「正在思考…」、工具组「进行中」标记随 streaming 联动。 */
@@ -59,6 +67,7 @@ function setStreaming(on) {
   state.streaming = on;
   if (!on) state.streamingChatId = null;
   $('#input').disabled = on;
+  renderSendButton();
   updateSendState();
   if (!on) removeThinkingInline();
   updateEmptyState();
@@ -557,14 +566,14 @@ function resetToolGroup(atMs) {
   turnDone = false;
 }
 
-/** turn 结束收尾：完成后收拢过程为一行「本轮结束 · 用时 X」（点击 > 展开）；
-    有 token 用量时在末尾追加用量行；无工具轮次保留普通收尾行。 */
+/** turn 结束收尾：完成后收拢过程为一行「本轮结束 · 用时 X」（暂停则为「已暂停 · 用时 X」，
+    点击 > 展开）；有 token 用量时在末尾追加用量行；无工具轮次保留普通收尾行。 */
 function finishTurn(payload = {}, target = timeline, at) {
   if (turnDone) return;
   turnDone = true;
   const endMs = at ? Date.parse(at) : Date.now();
   const secs = Math.max(1, Math.round(((Number.isFinite(endMs) ? endMs : Date.now()) - turnStartedAt) / 1000));
-  const label = `本轮结束 · 用时 ${formatDuration(secs)}`;
+  const label = payload.paused ? `已暂停 · 用时 ${formatDuration(secs)}` : `本轮结束 · 用时 ${formatDuration(secs)}`;
   if (anyToolStarted && toolGroup && toolGroup.target === target) {
     toolGroup.details.open = false; // 收拢隐藏思考与行动过程
     toolGroup.label.textContent = label;
@@ -912,6 +921,23 @@ async function maybeOpenUrl(text) {
   return true;
 }
 
+/** 暂停本轮：POST /api/chat/pause；成功后 done 事件（paused:true）经现有 SSE 流到达并收尾。 */
+async function pauseChat() {
+  try {
+    const res = await fetch('/api/chat/pause', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-requested-with': CSRF },
+      body: JSON.stringify({ chatId: state.chatId ?? undefined }),
+    });
+    if (!res.ok) {
+      addBubble('system', { error: `暂停失败 ${res.status}` });
+      return;
+    }
+  } catch {
+    addBubble('system', { error: '暂停请求失败（网络）' });
+  }
+}
+
 async function send() {
   const text = $('#input').value.trim();
   if (!text || state.streaming) return;
@@ -1002,7 +1028,10 @@ async function send() {
 }
 
 $('#input').addEventListener('input', updateSendState);
-$('#send').addEventListener('click', send);
+$('#send').addEventListener('click', () => {
+  if (state.streaming) void pauseChat();
+  else void send();
+});
 $('#input').addEventListener('keydown', (e) => {
   if (e.key === 'Enter' && !e.shiftKey) {
     e.preventDefault();
