@@ -424,7 +424,7 @@ body.dragging { user-select: none; cursor: col-resize; }
   margin: 0 20px 16px;
   box-shadow: var(--shadow);
 }
-/* 工具过程折叠组：扁平行（无卡片气泡），运行中自动展开，完成后收拢为一行「已完成，用时 X」 */
+/* 工具过程折叠组：扁平行（无卡片气泡），运行中自动展开，完成后收拢为一行「本轮结束 · 用时 X」 */
 .tool-group { background: none; border: none; box-shadow: none; border-radius: 0; }
 .tool-group:not([open]) .expand-all { display: none; } /* 收拢时只留一行，展开后才有「展开全部」 */
 .tool-group > summary,

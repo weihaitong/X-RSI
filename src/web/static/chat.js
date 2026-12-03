@@ -400,7 +400,7 @@ function updateEmptyState() {
 }
 
 // 工具过程（参照工作台形态）：turn 内思考与命令步骤收进「执行了命令」折叠组，
-// 运行中自动展开（当前命令持续可见）；turn 完成后收拢为一行「已完成，用时 X」，
+// 运行中自动展开（当前命令持续可见）；turn 完成后收拢为一行「本轮结束 · 用时 X」（只表示这一轮结束，不代表任务完成），
 // 点击 > 箭头再展开看过程。每步摘要 = 图标 + 动作标签 + 人话描述；思考为独立 💭 条目
 let toolGroup = null;
 const toolInFlight = new Map(); // toolCallId → step
@@ -557,14 +557,14 @@ function resetToolGroup(atMs) {
   turnDone = false;
 }
 
-/** turn 结束收尾：完成后收拢过程为一行「已完成，用时 X」（点击 > 展开）；
+/** turn 结束收尾：完成后收拢过程为一行「本轮结束 · 用时 X」（点击 > 展开）；
     有 token 用量时在末尾追加用量行；无工具轮次保留普通收尾行。 */
 function finishTurn(payload = {}, target = timeline, at) {
   if (turnDone) return;
   turnDone = true;
   const endMs = at ? Date.parse(at) : Date.now();
   const secs = Math.max(1, Math.round(((Number.isFinite(endMs) ? endMs : Date.now()) - turnStartedAt) / 1000));
-  const label = `已完成，用时 ${formatDuration(secs)}`;
+  const label = `本轮结束 · 用时 ${formatDuration(secs)}`;
   if (anyToolStarted && toolGroup && toolGroup.target === target) {
     toolGroup.details.open = false; // 收拢隐藏思考与行动过程
     toolGroup.label.textContent = label;
@@ -963,7 +963,7 @@ async function send() {
       }
       removeThinkingInline(); // 有实质内容到达 → 提示退场
       // 助手文本路由：工具执行中 → 思考独立条目（插在当前步骤前）；首个工具前 → 缓冲；
-      // 工具结束后的 → 最终答复气泡；done → 收尾「已完成 · 用时 Ns」
+      // 工具结束后的 → 最终答复气泡；done → 收尾「本轮结束 · 用时 Ns」
       if (kind === 'assistant' && payload.delta && !payload.done) {
         if (currentInFlight) {
           addThinkingEntry(payload.delta);

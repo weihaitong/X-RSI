@@ -12,9 +12,10 @@ import { webDirs } from './webstate.ts';
 const repoRoot = resolve(dirname(import.meta.dirname), '..');
 
 export type PiSessionLike = {
-  prompt(text: string): Promise<void>;
+  prompt(text: string, options?: { streamingBehavior?: 'steer' | 'followUp' }): Promise<void>;
   subscribe(fn: (e: unknown) => void): () => void;
   dispose(): void;
+  isStreaming: boolean;
 };
 
 export type PiHubBindings = {
@@ -249,9 +250,26 @@ export function createPiHub(opts: { stateRoot: string; user: string; bindings: P
     const userSeq = await appendChatEvent(stateRoot, chatId, user, { kind: 'user', payload: { text } });
     yield { seq: userSeq, kind: 'user', payload: { text }, at: new Date().toISOString() };
 
-    const pending = session.prompt(text)
+    // 会话忙（上一轮仍在跑）：走 SDK followUp 排队语义（本轮结束后自动处理），并给用户可见提示；
+    // 不排队会让 Pi SDK 抛 "Agent is already processing ..." 原始报错。
+    const busy = session.isStreaming === true;
+    if (busy) {
+      enqueue(st, chatId, { seq: 0, kind: 'system', payload: { note: '上一轮仍在进行中，本条消息已排队，将在本轮结束后自动处理。' }, at: new Date().toISOString() }, false);
+    }
+
+    const pending = session.prompt(text, busy ? { streamingBehavior: 'followUp' } : undefined)
       .catch((e) => {
-        enqueue(st, chatId, { seq: 0, kind: 'system', payload: { error: e instanceof Error ? e.message : String(e) }, at: new Date().toISOString() }, true);
+        const raw = e instanceof Error ? e.message : String(e);
+        // 竞态/整理上下文等路径仍可能触发 SDK 忙态拒绝：翻译成用户可读文案，不透传英文 SDK 报错
+        const busyRejected = /Agent is already processing/i.test(raw);
+        enqueue(st, chatId, {
+          seq: 0,
+          kind: 'system',
+          payload: busyRejected
+            ? { error: '会话仍在处理上一轮任务（可能正在整理上下文），本条消息未能送达，请稍候重发。', retryable: true }
+            : { error: raw },
+          at: new Date().toISOString(),
+        }, true);
       })
       .then(async () => {
         // 兜底：prompt 已结束但 done 标记从未到达（异常路径）→ 结束流，防挂起。

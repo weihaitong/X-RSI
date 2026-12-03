@@ -39,6 +39,7 @@ function fakeBindings(record) {
         dispose() {
           disposed = true;
         },
+        isStreaming: false,
         emit(ev) {
           if (listener) listener(ev);
         },
@@ -134,6 +135,58 @@ test('tool events projected from SDK tool_execution_start / tool_execution_end',
   assert.equal(result.payload.isError, false);
   const done = events.filter((e) => e.kind === 'assistant' && e.payload.done);
   assert.equal(done.length, 1, 'done only at agent_settled');
+});
+
+test('busy session: prompt queued with streamingBehavior followUp instead of throwing', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'ersi-pihub-busy-'));
+  const record = [];
+  const hub = createPiHub({ stateRoot: root, user: 'admin', bindings: fakeBindings(record) });
+  const session = await hub.ensureChat('chat-1');
+  session.isStreaming = true;
+  let call = null;
+  session.prompt = async (text, options) => {
+    call = { text, options };
+    session.emit({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'ok' } });
+    session.emit({ type: 'agent_settled' });
+  };
+  const events = [];
+  for await (const ev of hub.prompt('chat-1', 'hello')) events.push(ev);
+  assert.deepEqual(call, { text: 'hello', options: { streamingBehavior: 'followUp' } }, 'followUp passed when session busy');
+  assert.equal(events.filter((e) => e.kind === 'system' && e.payload.error).length, 0, 'no SDK error surfaced');
+});
+
+test('busy session: queue notice tells the user the message is queued', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'ersi-pihub-busy-note-'));
+  const record = [];
+  const hub = createPiHub({ stateRoot: root, user: 'admin', bindings: fakeBindings(record) });
+  const session = await hub.ensureChat('chat-1');
+  session.isStreaming = true;
+  session.prompt = async () => {
+    session.emit({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'ok' } });
+    session.emit({ type: 'agent_settled' });
+  };
+  const events = [];
+  for await (const ev of hub.prompt('chat-1', 'hello')) events.push(ev);
+  const notice = events.find((e) => e.kind === 'system' && e.payload.note);
+  assert.ok(notice, 'queue notice emitted');
+  assert.ok(notice.payload.note.includes('排队'), 'queueing explained to user');
+});
+
+test('already-processing rejection: raw SDK error translated to friendly Chinese with retry', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'ersi-pihub-busy-err-'));
+  const record = [];
+  const hub = createPiHub({ stateRoot: root, user: 'admin', bindings: fakeBindings(record) });
+  const session = await hub.ensureChat('chat-1');
+  session.prompt = async () => {
+    throw new Error("Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message.");
+  };
+  const events = [];
+  for await (const ev of hub.prompt('chat-1', 'hello')) events.push(ev);
+  const err = events.find((e) => e.kind === 'system' && e.payload.error);
+  assert.ok(err, 'system error emitted');
+  assert.ok(err.payload.error.includes('会话'), 'friendly Chinese message');
+  assert.ok(!err.payload.error.includes('streamingBehavior'), 'raw SDK error not leaked to user');
+  assert.equal(err.payload.retryable, true, 'retry affordance');
 });
 
 test('empty-run detection: no text + no tools + stopReason=error → visible system error event with real cause', async () => {

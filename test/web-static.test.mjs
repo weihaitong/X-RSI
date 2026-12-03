@@ -206,10 +206,10 @@ test('stream-safe markdown: raw text accumulated, whole body re-rendered per del
   assert.ok(!js.includes('innerHTML += md('), 'no per-chunk markdown parsing (breaks tables/code fences)');
 });
 
-test('reference-style process display: 执行了命令 header, 已完成 footer, icon + smart description', () => {
+test('reference-style process display: 执行了命令 header, 本轮结束 footer, icon + smart description', () => {
   const js = readFileSync(join(staticDir, 'chat.js'), 'utf8');
   assert.ok(js.includes('执行了命令'), 'group header text');
-  assert.ok(js.includes('已完成，用时'), 'turn completion footer with duration');
+  assert.ok(js.includes('本轮结束 · 用时'), 'turn completion footer with duration (not task completion)');
   assert.ok(js.includes('describeCommand('), 'smart command description');
   assert.ok(js.includes('列出'), 'ls → 列出 template');
   assert.ok(js.includes('💭'), 'thinking icon');
@@ -360,7 +360,7 @@ test('fmt.js: duration 分+秒 format and token K rounding (harness style)', asy
   assert.equal(formatTokens(999), '999');
 });
 
-test('harness process display: auto-open while running, auto-collapse to 已完成，用时 line on completion', () => {
+test('harness process display: auto-open while running, auto-collapse to 本轮结束 · 用时 line on completion', () => {
   const js = readFileSync(join(staticDir, 'chat.js'), 'utf8');
   assert.ok(js.includes('details.open = true'), 'process auto-opens on first tool of turn');
   assert.ok(js.includes('details.open = false'), 'process force-collapses on completion');
