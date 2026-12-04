@@ -122,6 +122,90 @@ body.dragging { user-select: none; cursor: col-resize; }
   margin-right: 4px;
 }
 #history[open] > summary::before { transform: rotate(90deg); }
+/* 侧栏「运行」恢复入口：待批准/待执行/执行中/已暂停 + 徽标计数 */
+#runs { border-bottom: 1px solid var(--border); }
+#runs > summary {
+  padding: 10px 12px;
+  cursor: pointer;
+  font-size: 12px;
+  color: var(--muted);
+  user-select: none;
+  list-style: none;
+}
+#runs > summary::before {
+  content: '>';
+  color: var(--accent);
+  display: inline-block;
+  transition: transform 0.15s ease;
+  font-weight: 600;
+  margin-right: 4px;
+}
+#runs[open] > summary::before { transform: rotate(90deg); }
+.runs-badge {
+  margin-left: 4px;
+  background: var(--accent);
+  color: #fff;
+  border-radius: 8px;
+  font-size: 10px;
+  padding: 1px 6px;
+  vertical-align: 1px;
+}
+#runs-list { list-style: none; }
+.run-row {
+  padding: 8px 12px;
+  border-top: 1px solid var(--border);
+  font-size: 12px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.run-id {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.run-id.clickable { cursor: pointer; }
+.run-id.clickable:hover { text-decoration: underline; }
+.run-badge {
+  flex-shrink: 0;
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 8px;
+}
+.run-badge.draft { background: var(--accent-soft); color: var(--accent); }
+.run-badge.frozen { background: #fef3c7; color: var(--warn); }
+.run-badge.active { background: #f3f4f6; color: var(--muted); }
+.run-actions { margin-left: auto; flex-shrink: 0; display: flex; gap: 4px; }
+#runs .run-actions button {
+  font-size: 11px;
+  background: none;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 2px 8px;
+  color: var(--accent);
+  cursor: pointer;
+}
+#runs .run-actions button.ok { border-color: var(--ok); color: var(--ok); }
+/* 运行结论：同窗口内联（不弹新标签） */
+.conclusion { margin-top: 8px; border-top: 1px solid var(--border); padding-top: 6px; }
+.conclusion > summary {
+  cursor: pointer;
+  font-size: 12px;
+  color: var(--muted);
+  user-select: none;
+  list-style: none;
+}
+.conclusion > summary::before {
+  content: '>';
+  color: var(--accent);
+  display: inline-block;
+  transition: transform 0.15s ease;
+  font-weight: 600;
+  margin-right: 4px;
+}
+.conclusion[open] > summary::before { transform: rotate(90deg); }
+.conclusion-body { margin-top: 8px; max-height: 40vh; overflow-y: auto; font-size: 13px; }
 #session-list { list-style: none; }
 .session {
   padding: 10px 12px;
@@ -133,6 +217,9 @@ body.dragging { user-select: none; cursor: col-resize; }
   gap: 6px;
 }
 .session:hover { background: var(--accent-soft); }
+/* 当前查看的会话：持续高亮 + 左侧竖条（inset 阴影避免布局位移） */
+.session.active { background: var(--accent-soft); box-shadow: inset 2px 0 0 var(--accent); }
+.session.active .session-title { font-weight: 600; }
 /* 会话行 ⋯ 菜单按钮：hover 显现，不抢行点击 */
 .session { position: relative; }
 .session-title {
@@ -363,6 +450,7 @@ body.dragging { user-select: none; cursor: col-resize; }
   flex-shrink: 0;
 }
 .choice-option.selected .choice-dot { border-color: var(--accent); background: var(--accent); box-shadow: inset 0 0 0 2px var(--panel); }
+.choice-status { font-size: 12px; color: var(--muted); margin: 6px 0 2px; min-height: 1em; }
 .choice-custom { display: flex; align-items: center; }
 .choice-custom input {
   flex: 1;
@@ -413,6 +501,7 @@ body.dragging { user-select: none; cursor: col-resize; }
 
 /* 底部固定输入：宣纸色长圆条 */
 #composer {
+  position: relative;
   flex-shrink: 0;
   display: flex;
   gap: 10px;
@@ -424,6 +513,30 @@ body.dragging { user-select: none; cursor: col-resize; }
   margin: 0 20px 16px;
   box-shadow: var(--shadow);
 }
+/* 输入候选面板（@ 文件引用 / 快捷命令）：绝对定位在输入框上方，跟随 composer 定位 */
+.input-menu {
+  position: absolute;
+  bottom: calc(100% + 8px);
+  left: 8px;
+  right: 8px;
+  max-height: 240px;
+  overflow-y: auto;
+  z-index: 30;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+.input-menu-item {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 10px;
+  font-size: 13px;
+  cursor: pointer;
+}
+.input-menu-item.is-active { background: var(--accent-soft); }
+.input-menu-item .sub { color: var(--muted); font-size: 12px; }
+.input-menu-item.is-disabled { color: var(--muted); cursor: default; }
 /* 工具过程折叠组：扁平行（无卡片气泡），运行中自动展开，完成后收拢为一行「本轮结束 · 用时 X」 */
 .tool-group { background: none; border: none; box-shadow: none; border-radius: 0; }
 .tool-group:not([open]) .expand-all { display: none; } /* 收拢时只留一行，展开后才有「展开全部」 */

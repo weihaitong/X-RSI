@@ -35,6 +35,10 @@
         <ul id="session-list"></ul>
         <button id="show-more" class="link hidden">展开其余会话</button>
       </details>
+      <details id="runs">
+        <summary>运行 <span id="runs-badge" class="runs-badge hidden">0</span></summary>
+        <ul id="runs-list"></ul>
+      </details>
     </aside>
     <div id="sidebar-resizer"></div>
 
@@ -51,6 +55,7 @@
 
       <div id="composer">
         <textarea id="input" rows="2" placeholder="说出你的梦想……"></textarea>
+        <div id="input-menu" class="input-menu hidden" role="listbox"></div>
         <button id="send" title="发送" disabled>
           <svg viewBox="0 0 20 20" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
             <!-- 一落一起：起点小圆点（梯度下降的谷底点）→ 墨青弧线向右上飞出，末端小箭头 -->

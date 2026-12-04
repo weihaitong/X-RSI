@@ -182,6 +182,18 @@ test('running state: input locked; inline thinking hint below the user message (
   assert.ok(js.includes('进行中'), 'tool group shows in-progress marker');
 });
 
+test('session browsing UX: active highlight, brand empty state, turn-aligned pagination params', () => {
+  const js = readFileSync(join(staticDir, 'chat.js'), 'utf8');
+  const css = readFileSync(join(staticDir, 'chat.css'), 'utf8');
+  assert.ok(js.includes('minTurns=3') && js.includes('minTurns=2'), 'first page asks 3 full turns, load-earlier 2');
+  assert.ok(js.includes('syncSessionActive'), 'highlight sync helper exists');
+  assert.ok(js.split('syncSessionActive').length - 1 >= 3, 'synced on open/new-chat/first-frame');
+  assert.ok(js.includes('json.messages.length'), 'openChat guards empty chat before printing time line');
+  assert.ok(js.includes('Array.isArray(json?.messages)'), 'openChat bails with visible error when history fetch fails');
+  assert.ok(css.includes('.session.active'), 'active session row styled');
+  assert.ok(css.includes('inset 2px 0 0 var(--accent)'), 'left accent bar via inset (no layout shift)');
+});
+
 test('tool steps: collapsible full process with 思考/入参/结果 and expand-all', () => {
   const js = readFileSync(join(staticDir, 'chat.js'), 'utf8');
   assert.ok(js.includes('tool-step'), 'per-step collapsible details');
@@ -472,4 +484,48 @@ test('sidebar: draggable width (160-480 persisted) + hide/show toggle persisted'
   assert.ok(js.includes('setSidebarHidden('), 'hide/show helper');
   assert.ok(css.includes('cursor: col-resize'), 'resizer affordance');
   assert.ok(css.includes('body.dragging'), 'text selection disabled while dragging');
+});
+
+test('static contract: 运行侧栏标记与 pending 引用', () => {
+  const js = readFileSync(join(staticDir, 'chat.js'), 'utf8');
+  const html = readFileSync(join(staticDir, 'index.html'), 'utf8');
+  assert.ok(html.includes('id="runs"') && html.includes('id="runs-badge"') && html.includes('id="runs-list"'), 'runs block markup in sidebar');
+  assert.ok(js.includes('/api/ops/pending'), 'pending endpoint referenced');
+  assert.ok(js.includes('refreshRuns'), 'refreshRuns defined');
+});
+
+test('static contract: 登录路径同步运行侧栏', () => {
+  const js = readFileSync(join(staticDir, 'chat.js'), 'utf8');
+  assert.ok(js.includes('登录后同步「运行」侧栏'), 'login success path refreshes runs block');
+});
+
+test('static contract: 状态查询在原会话弹出执行/批准卡（runId= 输出 + 分流 + 去重）', () => {
+  const js = readFileSync(join(staticDir, 'chat.js'), 'utf8');
+  const tools = readFileSync(join(repoRoot, 'src', 'web', 'tools.ts'), 'utf8');
+  assert.ok(tools.includes('runId=${s.runId}'), 'ersi_status result leads with runId=');
+  assert.ok(js.includes('maybeOpsCard'), 'intent card dispatch by plan state');
+  assert.ok(js.includes('shownOpsCards'), 'per-session dedupe');
+});
+
+test('static contract: failed 恢复入口（重试）与单选点击即提交', () => {
+  const js = readFileSync(join(staticDir, 'chat.js'), 'utf8');
+  assert.ok(js.includes('已失败'), 'failed badge label');
+  assert.ok(js.includes("'重试'"), 'retry button label');
+  assert.ok(js.includes('submit.click()'), 'single-select option click submits directly');
+});
+
+test('input menu: @ file picker wired to /api/fs with debounce and keyboard guard', () => {
+  const js = readFileSync(join(staticDir, 'chat.js'), 'utf8');
+  const html = readFileSync(join(staticDir, 'index.html'), 'utf8');
+  const css = readFileSync(join(staticDir, 'chat.css'), 'utf8');
+  assert.ok(html.includes('id="input-menu"'), 'menu container in composer');
+  assert.ok(css.includes('.input-menu') && css.includes('.is-active'), 'menu styles');
+  assert.ok(js.includes('inputMenu'), 'menu state');
+  assert.ok(js.includes("'/api/fs?q='"), 'file listing endpoint');
+  assert.ok(js.includes('inputMenu.open'), 'Enter guard checks menu before send');
+  assert.ok(js.includes('FS_DEBOUNCE_MS') && js.includes('= 150'), 'debounce constant 150ms');
+  assert.ok(js.includes('AbortController'), 'stale fetch cancelled');
+  assert.ok(js.includes('ArrowDown') && js.includes('ArrowUp'), 'keyboard navigation');
+  assert.ok(js.includes('replaceInputWord'), 'word replacement helper');
+  assert.ok(js.split('closeInputMenu').length - 1 >= 3, 'closed on definition/outside-click/select');
 });

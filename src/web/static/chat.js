@@ -13,13 +13,13 @@ const el = (tag, cls, text) => {
 
 const CSRF = 'ersi-web';
 
-async function api(path, { method = 'GET', body } = {}) {
+async function api(path, { method = 'GET', body, signal } = {}) {
   const headers = {};
   if (body !== undefined) {
     headers['content-type'] = 'application/json';
     headers['x-requested-with'] = CSRF;
   }
-  const res = await fetch(path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
+  const res = await fetch(path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body), signal });
   if (res.status === 401 && !path.includes('/auth/')) {
     showLogin();
     throw new Error('unauthorized');
@@ -44,10 +44,19 @@ const state = {
   runId: '',
   draft: null, // {runId, payloadHash}
   plan: null, // {runId, payloadHash, mode}
+  modalMode: 'draft', // 弹窗语义：草稿批准 / 冻结计划执行
+  shownOpsCards: new Set(), // 本会话已弹过的 runId 操作卡（状态查询重复触发去重）
   streaming: false,
   streamingChatId: null, // 流式中的会话（换会话浏览时 ≠ chatId）
   busy: false,
 };
+
+/** 输入候选面板：@ 引用仓库文件（只插路径，Agent 自行读取）；/ 快捷命令。 */
+const inputMenu = { open: false, mode: 'file', q: '', items: [], active: 0 };
+const FS_DEBOUNCE_MS = 150;
+let fsDebounce = null;
+let fsAbort = null;
+const INPUT_TRIGGER_RE = /(?:^|\s)([@/])(\S*)$/;
 
 /** 发送按钮可用性：流式中恒可点（作为暂停按钮）；空闲时需输入非空（空输入时釉色很淡、不可点）。 */
 function updateSendState() {
@@ -93,7 +102,89 @@ function loadSidebarPrefs() {
     $('#sidebar').style.width = `${Math.min(SIDEBAR_MAX, Math.max(SIDEBAR_MIN, w))}px`;
   }
   if (localStorage.getItem('ersi.sidebarHidden') === '1') setSidebarHidden(true);
+  if (localStorage.getItem('ersi.runsOpen') === '1') $('#runs').open = true;
 }
+
+// ---------------------------------------------------------------- 侧栏「运行」恢复入口
+// 只读 pending 列表（待批准/待执行/执行中/已暂停）；按钮复用现有批准弹窗与 startJobOp（HMAC 门不变）。
+
+const RUN_BADGE = {
+  draft: { text: '待批准', cls: 'run-badge draft' },
+  frozen: { text: '待执行', cls: 'run-badge frozen' },
+  active: { text: '执行中', cls: 'run-badge active' },
+};
+
+async function refreshRuns() {
+  const list = $('#runs-list');
+  const badge = $('#runs-badge');
+  if (!list || !badge) return;
+  let json = null;
+  try {
+    const res = await api('/api/ops/pending');
+    json = res.status === 200 ? res.json : null;
+  } catch {
+    json = null;
+  }
+  if (!json || !Array.isArray(json.runs)) {
+    list.textContent = '';
+    badge.classList.add('hidden');
+    return;
+  }
+  renderRunsSidebar(json.runs);
+}
+
+function renderRunsSidebar(runs) {
+  const list = $('#runs-list');
+  const badge = $('#runs-badge');
+  list.textContent = '';
+  for (const r of runs) {
+    const row = el('li', 'run-row');
+    const id = el('span', 'run-id', r.runId);
+    if (r.kind === 'draft') {
+      id.classList.add('clickable');
+      id.addEventListener('click', () => void openDraftModal(r.runId));
+    } else if (r.kind === 'frozen') {
+      id.classList.add('clickable');
+      id.addEventListener('click', () => {
+        if (typeof openPlanModal === 'function') void openPlanModal(r.runId); // Task 4 提供
+      });
+    }
+    const meta = RUN_BADGE[r.kind] ?? RUN_BADGE.active;
+    const badgeText =
+      r.kind === 'active' && r.phase === 'paused' ? '已暂停'
+      : r.kind === 'active' && r.phase === 'failed' ? '已失败'
+      : meta.text;
+    row.appendChild(id);
+    row.appendChild(el('span', meta.cls, badgeText));
+    const actions = el('span', 'run-actions');
+    if (r.kind === 'draft') {
+      const btn = el('button', '', '查看并批准');
+      btn.addEventListener('click', () => void openDraftModal(r.runId));
+      actions.appendChild(btn);
+    } else if (r.kind === 'frozen') {
+      const btn = el('button', 'ok', '执行');
+      btn.addEventListener('click', () => void startJobOp('run', r.runId));
+      actions.appendChild(btn);
+    } else if (r.phase === 'paused' || r.phase === 'failed') {
+      const btn = el('button', '', r.phase === 'failed' ? '重试' : '续跑');
+      btn.addEventListener('click', () => void startJobOp('resume', r.runId));
+      actions.appendChild(btn);
+    }
+    row.appendChild(actions);
+    list.appendChild(row);
+  }
+  const count = runs.filter((r) => r.kind === 'draft' || r.kind === 'frozen').length;
+  if (count > 0) {
+    badge.textContent = String(count);
+    badge.classList.remove('hidden');
+  } else {
+    badge.classList.add('hidden');
+  }
+}
+
+$('#runs').addEventListener('toggle', () => {
+  localStorage.setItem('ersi.runsOpen', $('#runs').open ? '1' : '0');
+});
 
 $('#toggle-sidebar').addEventListener('click', () => setSidebarHidden(true));
 $('#show-sidebar').addEventListener('click', () => setSidebarHidden(false));
@@ -141,6 +232,7 @@ $('#login-form').addEventListener('submit', async (e) => {
   $('#login').classList.add('hidden');
   $('#app').classList.remove('hidden');
   await loadSessions();
+  void refreshRuns(); // 登录后同步「运行」侧栏
 });
 
 // ---------------------------------------------------------------- 会话列表
@@ -207,6 +299,7 @@ function renderSessionList(list) {
     const li = el('li', 'session');
     li.dataset.chatId = c.chatId;
     li.dataset.createdAt = c.createdAt;
+    if (c.chatId === state.chatId) li.classList.add('active');
     li.appendChild(el('span', 'session-title', c.title));
     const time = el('time', 'session-time', formatRelativeSessionTime(c.updatedAt));
     time.dateTime = c.updatedAt;
@@ -235,6 +328,13 @@ function renderSessionList(list) {
       hoverLeaveTimer = setTimeout(closeSessionHover, 120); // 留 120ms 给指针进入卡片
     });
     ul.appendChild(li);
+  }
+}
+
+/** 高亮当前会话：切会话/新建/首帧拿到 chatId 时同步行高亮（不重拉列表）。 */
+function syncSessionActive() {
+  for (const row of $('#session-list').querySelectorAll('.session')) {
+    row.classList.toggle('active', row.dataset.chatId === state.chatId);
   }
 }
 
@@ -363,15 +463,18 @@ document.addEventListener('mousedown', (e) => {
   if (e.target.closest('.session-more')) return;
   if (sessionMenu.chat && !$('#session-menu').contains(e.target)) closeSessionMenu();
   if (!$('#session-hover').contains(e.target)) closeSessionHover();
+  if (inputMenu.open && e.target !== $('#input') && !$('#input-menu').contains(e.target)) closeInputMenu();
 });
 window.addEventListener('scroll', () => {
   if (sessionMenu.chat) closeSessionMenu();
   closeSessionHover();
+  if (inputMenu.open) closeInputMenu();
 }, true);
 window.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
     closeSessionMenu();
     closeSessionHover();
+    if (inputMenu.open) closeInputMenu();
   }
 });
 
@@ -380,7 +483,8 @@ function resetToNewChat() {
   state.cursor = null;
   $('#timeline').textContent = '';
   $('#load-earlier').classList.add('hidden');
-  printTimeLine(nowHHMM());
+  syncSessionActive();
+  updateEmptyState(); // 时间线已清空 → 显示品牌空态（图标 + 愿景）
 }
 
 function nowHHMM(iso) {
@@ -712,6 +816,7 @@ function captureChoicesState(bodyEl) {
     custom: card.querySelector('.choice-custom input')?.value ?? '',
     submitted: card.dataset.submitted === '1',
     skipped: false,
+    status: card.querySelector('.choice-status')?.textContent ?? '',
   };
 }
 
@@ -746,6 +851,9 @@ function buildChoiceCard(spec, prev) {
   custom.placeholder = '输入自定义回答…';
   if (prev?.custom) custom.value = prev.custom;
 
+  const statusEl = el('div', 'choice-status muted');
+  if (prev?.status) statusEl.textContent = prev.status;
+
   const optsWrap = el('div', 'choice-opts');
   const sync = () => {
     for (const row of optsWrap.querySelectorAll('.choice-option')) {
@@ -770,6 +878,12 @@ function buildChoiceCard(spec, prev) {
         selected = new Set([id]);
       }
       sync();
+      if (!multi) {
+        submit.click(); // 单选：点击选项即提交（页面点一下就走，不再需要二次确认）
+        return;
+      }
+      submit.focus();
+      statusEl.textContent = `已选 ${selected.size} 项 · 点「提交」发送回答`;
     });
     optsWrap.appendChild(row);
   }
@@ -780,6 +894,9 @@ function buildChoiceCard(spec, prev) {
     if (custom.value.trim() !== '') {
       selected.clear();
       sync();
+      statusEl.textContent = '将发送自定义回答 · 点「提交」';
+    } else {
+      statusEl.textContent = '';
     }
   });
 
@@ -787,7 +904,11 @@ function buildChoiceCard(spec, prev) {
   const submit = el('button', '', '提交');
   const skip = el('button', 'secondary', '跳过');
   submit.addEventListener('click', () => {
-    if (card.dataset.submitted === '1' || state.streaming) return;
+    if (card.dataset.submitted === '1') return;
+    if (state.streaming) {
+      statusEl.textContent = '回复生成中，请稍后提交';
+      return;
+    }
     const answer = custom.value.trim()
       || [...selected].map((id) => spec.options.find((o) => String(o.id ?? o.label) === id)?.label ?? id).join('、');
     if (!answer) return;
@@ -803,6 +924,7 @@ function buildChoiceCard(spec, prev) {
 
   card.appendChild(optsWrap);
   if (allowCustom) card.appendChild(customRow);
+  card.appendChild(statusEl);
   card.appendChild(actions);
   return card;
 }
@@ -820,6 +942,36 @@ function addCard(cls, title, bodyNode) {
   updateEmptyState();
   scrollBottom();
   return card;
+}
+
+/** 运行结论：SUMMARY.md 内联渲染进当前窗口卡片（同窗口原则，不主动弹新标签）。 */
+async function appendConclusion(container, runId, phase) {
+  const details = el('details', 'conclusion');
+  details.open = true;
+  details.appendChild(el('summary', '', '运行结论'));
+  const body = el('div', 'conclusion-body');
+  let ok = false;
+  try {
+    const res = await fetch(`/api/artifacts/${runId}/SUMMARY.md`);
+    if (res.status === 200) {
+      body.innerHTML = md(await res.text());
+      ok = true;
+    }
+  } catch {
+    // 拉取失败 → 按无报告兜底
+  }
+  if (!ok) {
+    body.appendChild(el('p', '', `phase: ${phase}`));
+    body.appendChild(el('p', 'muted', '无 SUMMARY 报告'));
+  } else {
+    const link = el('a', 'muted', '新标签页打开');
+    link.href = `/api/artifacts/${runId}/SUMMARY.md`;
+    link.target = '_blank';
+    link.rel = 'noopener';
+    body.appendChild(link);
+  }
+  details.appendChild(body);
+  container.appendChild(details);
 }
 
 function jobCard(runId) {
@@ -857,6 +1009,12 @@ function jobCard(runId) {
             btn.addEventListener('click', () => void startJobOp('resume', runId));
             actions.appendChild(btn);
             body.appendChild(actions);
+          }
+          // 终态 → 同窗口内联结论（conclusionShown 防重：SSE 重连/重复事件不二次渲染）
+          if ((payload.phase === 'completed' || payload.phase === 'failed') && !body.dataset.conclusionShown) {
+            body.dataset.conclusionShown = '1';
+            void appendConclusion(body, runId, payload.phase);
+            void refreshRuns();
           }
         }
       }
@@ -992,6 +1150,7 @@ async function send() {
       if (kind === 'system' && payload.chatId) {
         state.chatId = payload.chatId;
         state.streamingChatId = payload.chatId;
+        syncSessionActive();
         continue;
       }
       removeThinkingInline(); // 有实质内容到达 → 提示退场
@@ -1021,7 +1180,7 @@ async function send() {
           const rid = m ? m[1] : null;
           if (rid) {
             state.runId = rid;
-            approveCard(rid);
+            void maybeOpsCard(rid);
           }
         } else if (payload.name === 'ersi_report') {
           const rid = (payload.input && payload.input.runId) || state.runId;
@@ -1032,31 +1191,152 @@ async function send() {
   }
   setStreaming(false);
   await loadSessions();
+  void refreshRuns(); // 每轮结束同步「运行」侧栏
 }
 
-$('#input').addEventListener('input', updateSendState);
+$('#input').addEventListener('input', () => {
+  updateSendState();
+  triggerInputMenu();
+});
 $('#send').addEventListener('click', () => {
   if (state.streaming) void pauseChat();
   else void send();
 });
 $('#input').addEventListener('keydown', (e) => {
+  // 面板打开时：Enter/Tab 选中、方向键移动、Esc 关闭——一律不得落入 Enter 发送分支
+  if (inputMenu.open) {
+    if (e.key === 'Enter' || e.key === 'Tab') {
+      e.preventDefault();
+      selectInputMenu(inputMenu.active);
+      return;
+    }
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      const n = inputMenu.items.length;
+      if (n) {
+        inputMenu.active = e.key === 'ArrowDown' ? Math.min(inputMenu.active + 1, n - 1) : Math.max(inputMenu.active - 1, 0);
+        renderInputMenu();
+      }
+      return;
+    }
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      closeInputMenu();
+      return;
+    }
+  }
   if (e.key === 'Enter' && !e.shiftKey) {
     e.preventDefault();
     void send();
   }
 });
 
+// ---------------------------------------------------------------- 输入候选面板（@ 文件引用 / 快捷命令）
+
+/** 解析光标前的触发词（@ 或 / 开头、无空白），打开/刷新对应候选；无触发词则关闭。 */
+function triggerInputMenu() {
+  if (state.streaming) return closeInputMenu();
+  const input = $('#input');
+  const m = INPUT_TRIGGER_RE.exec(input.value.slice(0, input.selectionStart ?? input.value.length));
+  if (!m) return closeInputMenu();
+  const trigger = m[1];
+  const q = m[2];
+  if (trigger === '/') return closeInputMenu(); // 命令菜单留给下一步
+  inputMenu.mode = 'file';
+  inputMenu.q = q;
+  inputMenu.items = [];
+  inputMenu.active = 0;
+  inputMenu.open = true;
+  renderInputMenu();
+  clearTimeout(fsDebounce);
+  fsDebounce = setTimeout(async () => {
+    try {
+      fsAbort?.abort();
+      const ctrl = new AbortController();
+      fsAbort = ctrl;
+      const { json } = await api('/api/fs?q=' + encodeURIComponent(q), { signal: ctrl.signal });
+      if (!inputMenu.open || inputMenu.mode !== 'file' || inputMenu.q !== q) return; // 过期响应丢弃
+      inputMenu.items = (json?.files ?? []).map((f) => ({ label: f.path, sub: f.repo, value: f.path }));
+      if (!inputMenu.items.length) inputMenu.items = [{ label: '无匹配文件', disabled: true }];
+      inputMenu.active = 0;
+      renderInputMenu();
+    } catch (err) {
+      if (err?.name !== 'AbortError' && inputMenu.open) {
+        inputMenu.items = [{ label: '文件列表加载失败', disabled: true }];
+        renderInputMenu();
+      }
+    }
+  }, FS_DEBOUNCE_MS);
+}
+
+function closeInputMenu() {
+  if (!inputMenu.open) return;
+  inputMenu.open = false;
+  inputMenu.items = [];
+  renderInputMenu();
+}
+
+function renderInputMenu() {
+  const menu = $('#input-menu');
+  menu.textContent = '';
+  inputMenu.items.forEach((item, i) => {
+    const row = el('div', `input-menu-item${i === inputMenu.active ? ' is-active' : ''}${item.disabled ? ' is-disabled' : ''}`);
+    row.setAttribute('role', 'option');
+    row.appendChild(el('span', '', item.label));
+    if (item.sub) row.appendChild(el('span', 'sub', item.sub));
+    if (item.disabled) return;
+    row.addEventListener('mouseenter', () => {
+      inputMenu.active = i;
+      renderInputMenu();
+    });
+    row.addEventListener('click', () => selectInputMenu(i));
+    menu.appendChild(row);
+  });
+  menu.classList.toggle('hidden', !inputMenu.open);
+}
+
+function selectInputMenu(i) {
+  const item = inputMenu.items[i];
+  if (!item || item.disabled) return;
+  if (inputMenu.mode === 'file') {
+    replaceInputWord('`' + item.value + '`'); // 反引号包路径，模型靠 read 工具自行读取
+  }
+}
+
+/** 用 replacement 替换触发词（保留其后的残留文本），光标落在替换文本末尾。 */
+function replaceInputWord(replacement) {
+  const input = $('#input');
+  const m = INPUT_TRIGGER_RE.exec(input.value.slice(0, input.selectionStart ?? input.value.length));
+  if (!m) return closeInputMenu();
+  const wordStart = m.index + (m[0][0] === m[1] ? 0 : 1); // 触发词可能带前导空白
+  const after = input.value.slice(input.selectionStart ?? input.value.length);
+  input.value = input.value.slice(0, wordStart) + replacement + after;
+  const caret = wordStart + replacement.length;
+  input.setSelectionRange(caret, caret);
+  input.focus();
+  closeInputMenu();
+  updateSendState();
+}
+
 // ---------------------------------------------------------------- 历史分页
 
 async function openChat(chatId, createdAt) {
   state.chatId = chatId;
   state.cursor = null;
+  state.shownOpsCards = new Set(); // 换会话后操作卡可重新弹出
+  syncSessionActive();
   $('#timeline').textContent = '';
-  printTimeLine(nowHHMM(createdAt));
-  const { json } = await api(`/api/chat/sessions/${chatId}/messages?limit=50`);
+  const { status, json } = await api(`/api/chat/sessions/${chatId}/messages?limit=50&minTurns=3`);
+  if (status !== 200 || !Array.isArray(json?.messages)) {
+    $('#load-earlier').classList.add('hidden');
+    addBubble('system', { error: `会话加载失败 ${status}` });
+    return;
+  }
+  if (json.messages.length) printTimeLine(nowHHMM(createdAt));
   renderHistory(json);
   updateEmptyState();
   $('#load-earlier').classList.toggle('hidden', !json.hasMore);
+  void refreshRuns();
 }
 
 function renderHistory(page) {
@@ -1067,7 +1347,7 @@ function renderHistory(page) {
 
 $('#load-earlier').addEventListener('click', async () => {
   if (!state.chatId || state.cursor === null) return;
-  const { json } = await api(`/api/chat/sessions/${state.chatId}/messages?limit=50&beforeId=${state.cursor}`);
+  const { json } = await api(`/api/chat/sessions/${state.chatId}/messages?limit=50&minTurns=2&beforeId=${state.cursor}`);
   const scroller = $('#timeline-wrap');
   const scrollTopBefore = scroller.scrollTop;
   const heightBefore = scroller.scrollHeight;
@@ -1102,6 +1382,15 @@ function approveCard(runId) {
   ]);
 }
 
+/** runId 意图卡分流：已冻结 → 执行卡；未冻结 → 批准卡；同会话同 runId 只弹一次（状态查询重复触发去重）。 */
+async function maybeOpsCard(runId) {
+  if (state.shownOpsCards.has(runId)) return;
+  state.shownOpsCards.add(runId);
+  const plan = await api(`/api/plan/${runId}`);
+  if (plan.status === 200) runCard(runId);
+  else approveCard(runId);
+}
+
 function runCard(runId) {
   actionCard(runId, '计划已冻结', [
     { label: '执行', cls: 'ok', onClick: () => void startJobOp('run', runId) },
@@ -1109,9 +1398,8 @@ function runCard(runId) {
 }
 
 function reportCard(runId) {
-  actionCard(runId, '报告已生成', [
-    { label: '打开报告', cls: 'secondary', onClick: () => window.open(`/api/artifacts/${runId}/SUMMARY.md`, '_blank') },
-  ]);
+  const card = addCard('ops', `报告 · ${runId}`, el('div', 'card-body'));
+  void appendConclusion(card.querySelector('.card-body'), runId, 'completed');
 }
 
 async function startJobOp(kind, runId) {
@@ -1136,6 +1424,7 @@ async function startJobOp(kind, runId) {
     }
     addBubble('assistant', { delta: `已发起 ${kind}：${runId}` });
     jobCard(runId);
+    void refreshRuns();
   } finally {
     state.busy = false;
   }
@@ -1150,8 +1439,28 @@ async function openDraftModal(runId) {
     return;
   }
   state.draft = { runId, payloadHash: json.payloadHash };
+  state.modalMode = 'draft';
   $('#modal-title').textContent = `草稿批准 · ${runId}`;
   $('#modal-body').innerHTML = md(json.md || '(empty)');
+  $('#modal-confirm').textContent = '批准冻结';
+  $('#modal-confirm').classList.remove('hidden');
+  $('#modal').classList.remove('hidden');
+}
+
+/** 冻结计划查看弹窗：候选/mode/窗口摘要 + 「执行」（复用 startJobOp 的 HMAC gate 流程）。 */
+async function openPlanModal(runId) {
+  const { status, json } = await api(`/api/plan/${runId}`);
+  if (status !== 200) {
+    addBubble('system', { error: json?.error ?? '读取计划失败' });
+    return;
+  }
+  state.runId = runId;
+  state.modalMode = 'plan';
+  const cands = (json.candidates ?? []).map((c) => `- ${c.id} ${c.delta}（${c.pod}）`).join('\n');
+  const win = json.window ? `${json.window.start}–${json.window.end}` : '—';
+  $('#modal-title').textContent = `计划 · ${runId}`;
+  $('#modal-body').innerHTML = md(`${cands}\n\n模式 ${json.mode ?? '?'} · 窗口 ${win}`);
+  $('#modal-confirm').textContent = '执行';
   $('#modal-confirm').classList.remove('hidden');
   $('#modal').classList.remove('hidden');
 }
@@ -1159,6 +1468,14 @@ async function openDraftModal(runId) {
 $('#modal-close').addEventListener('click', () => $('#modal').classList.add('hidden'));
 
 $('#modal-confirm').addEventListener('click', async () => {
+  if (state.modalMode === 'plan') {
+    const rid = state.runId;
+    $('#modal').classList.add('hidden');
+    $('#modal-confirm').textContent = '批准冻结';
+    state.modalMode = 'draft';
+    void startJobOp('run', rid);
+    return;
+  }
   const d = state.draft;
   if (!d) return;
   $('#modal-confirm').disabled = true;
@@ -1170,6 +1487,7 @@ $('#modal-confirm').addEventListener('click', async () => {
       addBubble('assistant', { delta: `已冻结：${res.json.digest} · 模式 ${res.json.mode} · 窗口 ${res.json.window.start}–${res.json.window.end}` });
       state.runId = d.runId;
       runCard(d.runId); // 冻结完成 → 情境卡给出「执行」
+      void refreshRuns();
     } else if (res.status === 409) {
       // 内容绑定失效：草稿在渲染后被改 → 重取重渲染强制重新确认
       await openDraftModal(d.runId);
@@ -1190,6 +1508,7 @@ $('#modal-confirm').addEventListener('click', async () => {
   if (status === 200) {
     $('#app').classList.remove('hidden');
     await loadSessions();
+    void refreshRuns();
   } else {
     showLogin();
   }
