@@ -57,6 +57,12 @@ const FS_DEBOUNCE_MS = 150;
 let fsDebounce = null;
 let fsAbort = null;
 const INPUT_TRIGGER_RE = /(?:^|\s)([@/])(\S*)$/;
+const COMMANDS = [
+  { cmd: '/status', desc: '运行状态概览' },
+  { cmd: '/new', desc: '新建对话' },
+  { cmd: '/resume', desc: '续跑指定 run（走浏览器批准）' },
+  { cmd: '/help', desc: '快捷命令说明' },
+];
 
 /** 发送按钮可用性：流式中恒可点（作为暂停按钮）；空闲时需输入非空（空输入时釉色很淡、不可点）。 */
 function updateSendState() {
@@ -1241,7 +1247,18 @@ function triggerInputMenu() {
   if (!m) return closeInputMenu();
   const trigger = m[1];
   const q = m[2];
-  if (trigger === '/') return closeInputMenu(); // 命令菜单留给下一步
+  if (trigger === '/') {
+    clearTimeout(fsDebounce);
+    fsAbort?.abort();
+    inputMenu.mode = 'cmd';
+    inputMenu.q = q;
+    inputMenu.items = COMMANDS.filter((c) => c.cmd.slice(1).includes(q)).map((c) => ({ label: c.cmd, sub: c.desc, value: c.cmd }));
+    if (!inputMenu.items.length) inputMenu.items = [{ label: '无匹配命令', disabled: true }];
+    inputMenu.active = 0;
+    inputMenu.open = true;
+    renderInputMenu();
+    return;
+  }
   inputMenu.mode = 'file';
   inputMenu.q = q;
   inputMenu.items = [];
@@ -1300,6 +1317,33 @@ function selectInputMenu(i) {
   if (!item || item.disabled) return;
   if (inputMenu.mode === 'file') {
     replaceInputWord('`' + item.value + '`'); // 反引号包路径，模型靠 read 工具自行读取
+  } else if (inputMenu.mode === 'cmd') {
+    void runCmd(item.value);
+  }
+}
+
+/** 快捷命令分发（纯客户端，不发消息给模型）：status 出状态气泡、new 重置会话、resume 填模板、help 出说明。 */
+async function runCmd(cmd) {
+  if (cmd === '/status') {
+    const { json } = await api('/api/ops/pending');
+    const runs = json?.runs ?? [];
+    const count = (k) => runs.filter((r) => r.kind === k).length;
+    addBubble('system', { note: `**运行状态**：草稿 ${count('draft')} · 已冻结 ${count('frozen')} · 执行中 ${count('active')} · 已失败 ${count('failed')}` });
+    replaceInputWord('');
+    return;
+  }
+  if (cmd === '/new') {
+    replaceInputWord('');
+    resetToNewChat();
+    return;
+  }
+  if (cmd === '/resume') {
+    replaceInputWord('继续执行'); // 残留 runId 原样保留，用户确认后 Enter 发送，走既有意图流
+    return;
+  }
+  if (cmd === '/help') {
+    addBubble('system', { note: '**输入框**：`@` 引用仓库文件 · `/status` 运行状态 · `/new` 新对话 · `/resume <runId>` 续跑 · `/help` 本说明。Enter 发送，Shift+Enter 换行。' });
+    replaceInputWord('');
   }
 }
 

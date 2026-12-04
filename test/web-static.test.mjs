@@ -529,3 +529,19 @@ test('input menu: @ file picker wired to /api/fs with debounce and keyboard guar
   assert.ok(js.includes('replaceInputWord'), 'word replacement helper');
   assert.ok(js.split('closeInputMenu').length - 1 >= 3, 'closed on definition/outside-click/select');
 });
+
+test('slash commands: status/new/resume/help client-side dispatch', () => {
+  const js = readFileSync(join(staticDir, 'chat.js'), 'utf8');
+  assert.ok(js.includes('COMMANDS'), 'command registry');
+  assert.ok(js.includes('runCmd('), 'command dispatch helper');
+  for (const cmd of ['/status', '/new', '/resume', '/help']) {
+    assert.ok(js.includes(cmd), `command ${cmd}`);
+  }
+  assert.ok(js.includes('继续执行'), 'resume fills template text (no auto send)');
+});
+
+test('docs: usage.md documents @ reference and slash commands', () => {
+  const usage = readFileSync(join(repoRoot, 'docs', 'usage.md'), 'utf8');
+  assert.ok(usage.includes('@'), '@ reference documented');
+  assert.ok(usage.includes('/status') && usage.includes('/resume'), 'slash commands documented');
+});
