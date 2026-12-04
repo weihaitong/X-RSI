@@ -151,17 +151,38 @@ export async function createWebServer(opts: WebServerOpts): Promise<{ server: Re
       if (req.method === 'GET' && path === '/api/chat/sessions') {
         const user = requireAuth();
         if (user === null) return;
-        sendJson(res, 200, await listChats(stateRoot, user));
+        const chats = await listChats(stateRoot, user);
+        // 忙状态合并（前端会话行「进行中」徽标与停止入口数据源）
+        for (const c of chats) {
+          const st = deps.hub.chatStatus(c.chatId);
+          c.busy = st.busy;
+          c.steps = st.steps;
+          c.startedAtMs = st.startedAtMs;
+        }
+        sendJson(res, 200, chats);
         return;
       }
       if (req.method === 'POST' && path === '/api/chat/events') {
-        // 客户端本地动作（如打开网址）的持久化：不触发模型，只进聊天历史
+        // 客户端本地动作（如打开网址）的持久化：不触发模型，只进聊天历史；
+        // card 事件（job/操作卡落盘）同样只进历史，重放时前端按实时状态渲染
         const user = requireMutationGuard();
         if (user === null) return;
         const body = await readBody(req);
-        if (!body || !['user', 'system'].includes(String(body.kind)) || typeof body.payload !== 'object' || body.payload === null) {
-          sendJson(res, 400, { error: 'kind must be user|system with payload object' });
+        if (!body || !['user', 'system', 'card'].includes(String(body.kind)) || typeof body.payload !== 'object' || body.payload === null) {
+          sendJson(res, 400, { error: 'kind must be user|system|card with payload object' });
           return;
+        }
+        // card 事件只会出现在既有会话中（runId 由会话内工具产生）：chatId 必填 + runId 格式校验
+        if (body.kind === 'card') {
+          if (typeof body.chatId !== 'string' || !body.chatId) {
+            sendJson(res, 400, { error: 'card events require chatId' });
+            return;
+          }
+          const runId = (body.payload as { runId?: string }).runId;
+          if (typeof runId !== 'string' || !validateRunId(runId)) {
+            sendJson(res, 400, { error: 'card events require a valid runId' });
+            return;
+          }
         }
         const chatId = typeof body.chatId === 'string' && body.chatId ? body.chatId : randomUUID();
         if (!/^[A-Za-z0-9._-]{1,64}$/.test(chatId)) {
@@ -170,7 +191,7 @@ export async function createWebServer(opts: WebServerOpts): Promise<{ server: Re
         }
         const payload = body.payload as { text?: string };
         await touchChat(stateRoot, user, chatId, typeof body.chatId === 'string' ? {} : { title: (payload.text ?? '链接').slice(0, 40) });
-        const seq = await appendChatEvent(stateRoot, chatId, user, { kind: body.kind as 'user' | 'system', payload });
+        const seq = await appendChatEvent(stateRoot, chatId, user, { kind: body.kind as 'user' | 'system' | 'card', payload });
         sendJson(res, 200, { chatId, seq });
         return;
       }
@@ -214,6 +235,20 @@ export async function createWebServer(opts: WebServerOpts): Promise<{ server: Re
         // 幂等：忙态暂停返回 true；空闲/未知会话返回 false，不报错
         const paused = await deps.hub.pauseChat(chatId);
         sendJson(res, 200, { paused });
+        return;
+      }
+      if (req.method === 'POST' && path === '/api/chat/stop') {
+        const user = requireMutationGuard();
+        if (user === null) return;
+        const body = await readBody(req);
+        const chatId = typeof body?.chatId === 'string' ? body.chatId : '';
+        if (!/^[A-Za-z0-9._-]{1,64}$/.test(chatId)) {
+          sendJson(res, 400, { error: 'invalid chat-id' });
+          return;
+        }
+        // 只作用于该 chatId（hub.stopChat 内部严格隔离）；空闲/未知幂等 false
+        const stopped = await deps.hub.stopChat(chatId);
+        sendJson(res, 200, { stopped });
         return;
       }
       if (req.method === 'GET' && segments.length === 5 && segments[0] === 'api' && segments[1] === 'chat' && segments[2] === 'sessions' && segments[4] === 'messages') {

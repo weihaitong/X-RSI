@@ -41,6 +41,8 @@ function fakeHub() {
       yield { seq: 3, kind: 'assistant', payload: { delta: '', done: true }, at: '2026-12-02T00:00:02Z' };
     },
     pauseChat: async () => false,
+    stopChat: async () => false,
+    chatStatus: () => ({ busy: false, steps: 0, startedAtMs: null }),
     disposeChat: async () => {},
   };
 }
@@ -356,6 +358,68 @@ test('POST /api/chat/pause: invalid chat-id → 400; unauthenticated → 401', a
   assert.equal(bad.status, 400);
   const noAuth = await req(`${ctx.srv.url}/api/chat/pause`, { method: 'POST', body: { chatId: 'c1' } });
   assert.equal(noAuth.status, 401);
+});
+
+test('POST /api/chat/stop: busy → hub.stopChat called, 200 {stopped:true}; idle → {stopped:false}', async () => {
+  const ctx = await startServer();
+  const login = await req(`${ctx.srv.url}/api/auth/login`, { method: 'POST', body: { token: ctx.secrets.token }, csrf: false });
+  const cookie = cookieValue(login.cookies);
+  const calls = [];
+  ctx.deps.hub.stopChat = async (chatId) => {
+    calls.push(chatId);
+    return chatId === 'c1'; // 忙会话 true；其余幂等 false
+  };
+  const r = await req(`${ctx.srv.url}/api/chat/stop`, { method: 'POST', body: { chatId: 'c1' }, cookie });
+  assert.equal(r.status, 200);
+  assert.equal(r.json.stopped, true);
+  assert.deepEqual(calls, ['c1'], 'hub.stopChat called with chatId');
+  const idle = await req(`${ctx.srv.url}/api/chat/stop`, { method: 'POST', body: { chatId: 'nope' }, cookie });
+  assert.equal(idle.status, 200);
+  assert.equal(idle.json.stopped, false, 'idle → {stopped:false}, never 500');
+});
+
+test('POST /api/chat/stop: invalid chat-id → 400; unauthenticated → 401; no CSRF → 403', async () => {
+  const ctx = await startServer();
+  const login = await req(`${ctx.srv.url}/api/auth/login`, { method: 'POST', body: { token: ctx.secrets.token }, csrf: false });
+  const cookie = cookieValue(login.cookies);
+  const bad = await req(`${ctx.srv.url}/api/chat/stop`, { method: 'POST', body: { chatId: 'bad id!' }, cookie });
+  assert.equal(bad.status, 400);
+  const noCsrf = await req(`${ctx.srv.url}/api/chat/stop`, { method: 'POST', body: { chatId: 'c1' }, cookie, csrf: false });
+  assert.equal(noCsrf.status, 403);
+  const noAuth = await req(`${ctx.srv.url}/api/chat/stop`, { method: 'POST', body: { chatId: 'c1' } });
+  assert.equal(noAuth.status, 401);
+});
+
+test('GET /api/chat/sessions: 每项含 busy/steps/startedAtMs（来自 hub.chatStatus）', async () => {
+  const ctx = await startServer();
+  const login = await req(`${ctx.srv.url}/api/auth/login`, { method: 'POST', body: { token: ctx.secrets.token }, csrf: false });
+  const cookie = cookieValue(login.cookies);
+  await req(`${ctx.srv.url}/api/chat/events`, { method: 'POST', body: { chatId: 'c1', kind: 'user', payload: { text: 'x' } }, cookie });
+  ctx.deps.hub.chatStatus = (chatId) => (chatId === 'c1' ? { busy: true, steps: 3, startedAtMs: 1700000000000 } : { busy: false, steps: 0, startedAtMs: null });
+  const r = await req(`${ctx.srv.url}/api/chat/sessions`, { cookie });
+  assert.equal(r.status, 200);
+  const c1 = r.json.find((c) => c.chatId === 'c1');
+  assert.equal(c1.busy, true, 'busy merged from hub');
+  assert.equal(c1.steps, 3, 'steps merged from hub');
+  assert.equal(c1.startedAtMs, 1700000000000, 'startedAtMs merged from hub');
+});
+
+test('POST /api/chat/events kind=card: 落 JSONL；非法 runId 400；card 无 chatId 400', async () => {
+  const { srv, secrets, root } = await startServer();
+  const login = await req(`${srv.url}/api/auth/login`, { method: 'POST', body: { token: secrets.token }, csrf: false });
+  const cookie = cookieValue(login.cookies);
+  await req(`${srv.url}/api/chat/events`, { method: 'POST', body: { chatId: 'c1', kind: 'user', payload: { text: 'x' } }, cookie });
+  const ok = await req(`${srv.url}/api/chat/events`, { method: 'POST', body: { chatId: 'c1', kind: 'card', payload: { cardKind: 'job', runId: '20261202-040300-srv' } }, cookie });
+  assert.equal(ok.status, 200, ok.text);
+  const hist = await req(`${srv.url}/api/chat/sessions/c1/messages?limit=50`, { cookie });
+  const card = hist.json.messages.find((m) => m.kind === 'card');
+  assert.ok(card, 'card event in history');
+  assert.equal(card.payload.runId, '20261202-040300-srv');
+  assert.equal(card.payload.cardKind, 'job');
+  const badRun = await req(`${srv.url}/api/chat/events`, { method: 'POST', body: { chatId: 'c1', kind: 'card', payload: { cardKind: 'job', runId: '../etc' } }, cookie });
+  assert.equal(badRun.status, 400, 'invalid runId rejected');
+  const noChat = await req(`${srv.url}/api/chat/events`, { method: 'POST', body: { kind: 'card', payload: { cardKind: 'job', runId: '20261202-040300-srv' } }, cookie });
+  assert.equal(noChat.status, 400, 'card without chatId rejected');
 });
 
 test('open mode (loopback no-token): APIs reachable without cookie; CSRF/Origin guards kept', async () => {

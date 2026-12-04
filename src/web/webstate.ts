@@ -13,6 +13,10 @@ export type ChatMeta = {
   title: string;
   createdAt: string;
   updatedAt: string;
+  /** 忙状态（server 层从 hub.chatStatus 合并进会话列表响应；不落盘） */
+  busy?: boolean;
+  steps?: number;
+  startedAtMs?: number | null;
 };
 
 export type JobMeta = {

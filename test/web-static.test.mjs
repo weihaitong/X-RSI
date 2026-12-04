@@ -25,6 +25,9 @@ function fakeHub() {
     prompt: async function* () {
       yield { seq: 1, kind: 'user', payload: { text: 'x' }, at: '' };
     },
+    pauseChat: async () => false,
+    stopChat: async () => false,
+    chatStatus: () => ({ busy: false, steps: 0, startedAtMs: null }),
     disposeChat: async () => {},
   };
 }
