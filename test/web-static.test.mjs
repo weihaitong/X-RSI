@@ -61,6 +61,7 @@ test('static routes: index/chat.js/chat.css/vendor served with correct content-t
     ['/chat.css', 'text/css'],
     ['/fmt.js', 'text/javascript'],
     ['/input-menu.js', 'text/javascript'],
+    ['/card-state.js', 'text/javascript'],
     ['/vendor/marked.min.js', 'text/javascript'],
     ['/vendor/dompurify.min.js', 'text/javascript'],
     ['/logo.png', 'image/png'],
@@ -578,4 +579,13 @@ test('chat.js: 侧栏运行相关符号已删除，停止/恢复/徽标标记齐
   assert.ok(js.includes('停止本会话'), 'queued notice stop button');
   assert.ok(js.includes('进行中 · '), 'busy badge text');
   assert.ok(js.includes('payload.steps'), 'turn footer step count');
+});
+
+test('chat.js: card 事件落盘与重放标记', () => {
+  const js = readFileSync(join(staticDir, 'chat.js'), 'utf8');
+  assert.ok(js.includes('cardKind'), 'card event payload carries cardKind');
+  assert.ok(js.includes("kind: 'card'"), 'card events persisted to chat history');
+  assert.ok(js.includes('jobCard'), 'job card rendering');
+  assert.ok(js.includes('resolveOpsCardState'), 'ops card live-state rendering');
+  assert.ok(js.includes('persistCard'), 'card persistence helper');
 });

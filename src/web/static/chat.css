@@ -458,6 +458,8 @@ body.dragging { user-select: none; cursor: col-resize; }
 .card-head { padding: 8px 14px; border-bottom: 1px solid var(--border); font-weight: 600; color: var(--accent); font-size: 13px; }
 .card-body { padding: 12px 14px; overflow-x: auto; }
 .card.job .job-line { color: var(--ok); margin-bottom: 8px; }
+/* job 卡终态总计：「共 N 轮 · M 步 · 用时 X」 */
+.job-totals { margin-top: 8px; color: var(--text); font-size: 13px; font-weight: 600; }
 .job-log {
   background: var(--bg);
   border: 1px solid var(--border);

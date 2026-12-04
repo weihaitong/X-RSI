@@ -2,6 +2,7 @@
 // 无框架无构建：原生 ES module；markdown 用 vendored marked + DOMPurify（XSS 消毒）。
 import { formatDuration, formatTokens } from './fmt.js';
 import { menuKeyAction, statusSummary, resumeCommandText, fileRefFor } from './input-menu.js';
+import { resolveOpsCardState, describeJobSnapshot } from './card-state.js';
 /* global marked, DOMPurify */
 
 const $ = (sel) => document.querySelector(sel);
@@ -711,6 +712,18 @@ function addBubble(kind, payload, target = timeline, at) {
     addToolItem(payload, target);
     return null;
   }
+  // card 事件：job/操作卡重放（按实时状态渲染）；runId 回填防重集合
+  if (kind === 'card') {
+    const runId = payload.runId;
+    const cardKind = payload.cardKind;
+    if (runId) {
+      state.shownOpsCards.add(runId); // 历史重放防重复弹卡
+      persistedCards.add(`${cardKind}:${runId}`); // 历史重放防重复落盘
+    }
+    if (cardKind === 'job') jobCard(runId, target, at);
+    else if (cardKind === 'ops' && runId) void renderOpsCard(runId, target);
+    return null;
+  }
   // done 事件：不渲染气泡，只做回合收尾（收拢过程 + 用量行）；历史页会重放它
   if (kind === 'assistant' && payload.done) {
     finishTurn(payload, target, at);
@@ -916,11 +929,11 @@ function bodyElOf(node) {
   return node.closest('.body') ?? timeline;
 }
 
-function addCard(cls, title, bodyNode) {
+function addCard(cls, title, bodyNode, target = timeline) {
   const card = el('div', `card ${cls}`);
   card.appendChild(el('div', 'card-head', title));
   card.appendChild(bodyNode);
-  timeline.appendChild(card);
+  target.appendChild(card);
   updateEmptyState();
   scrollBottom();
   return card;
@@ -956,11 +969,35 @@ async function appendConclusion(container, runId, phase) {
   container.appendChild(details);
 }
 
-function jobCard(runId) {
+/** job 进度卡：快照渲染（历史重放/刷新）+ SSE 续显 + 终态总计与失败重试。
+ *  target 线程化：历史分页页签容器内同样正确渲染。 */
+function jobCard(runId, target = timeline, startedAt) {
   const body = el('div', 'card-body');
-  const card = addCard('job', `执行进度 · ${runId}`, body);
+  const card = addCard('job', `执行进度 · ${runId}`, body, target);
   body.innerHTML = '<div class="job-line">phase: …</div><pre class="job-log"></pre>';
   const logEl = body.querySelector('.job-log');
+  const lineEl = body.querySelector('.job-line');
+  // 历史重放：先取状态快照，终态直接渲染总计与结论（不再等 SSE）
+  void (async () => {
+    try {
+      const { status, json } = await api(`/api/ops/status/${runId}`);
+      if (status === 200 && json && (json.phase === 'completed' || json.phase === 'failed')) {
+        body.dataset.conclusionShown = '1';
+        lineEl.textContent = `phase: ${json.phase}`;
+        renderJobTotals(body, {
+          rounds: Array.isArray(json.rounds) ? json.rounds.length : 0,
+          steps: typeof json.steps === 'number' ? json.steps : 0,
+          startedAt: startedAt ?? null,
+          endedAt: typeof json.finishedAt === 'string' ? json.finishedAt : undefined,
+          failed: json.phase === 'failed',
+          runId,
+        });
+        if (json.phase === 'completed') void appendConclusion(body, runId, json.phase);
+      }
+    } catch {
+      // 快照失败 → 交给 SSE 续显
+    }
+  })();
   void (async () => {
     try {
       const res = await fetch(`/api/ops/jobs/${runId}/events`);
@@ -978,7 +1015,7 @@ function jobCard(runId) {
           if (!frame.startsWith('data: ')) continue;
           const { kind, payload } = JSON.parse(frame.slice(6));
           if (kind !== 'job') continue;
-          body.querySelector('.job-line').textContent = `phase: ${payload.phase} · round: ${payload.round} · step: ${payload.step}`;
+          lineEl.textContent = `phase: ${payload.phase} · round: ${payload.round} · step: ${payload.step}`;
           if (payload.logTail) {
             logEl.textContent += payload.logTail;
             logEl.scrollTop = logEl.scrollHeight;
@@ -992,10 +1029,13 @@ function jobCard(runId) {
             actions.appendChild(btn);
             body.appendChild(actions);
           }
-          // 终态 → 同窗口内联结论（conclusionShown 防重：SSE 重连/重复事件不二次渲染）
+          // 终态 → 总计 + 同窗口内联结论（conclusionShown 防重：SSE 重连/重复事件不二次渲染）
           if ((payload.phase === 'completed' || payload.phase === 'failed') && !body.dataset.conclusionShown) {
             body.dataset.conclusionShown = '1';
-            void appendConclusion(body, runId, payload.phase);
+            if (payload.steps != null || payload.rounds != null) {
+              renderJobTotals(body, { rounds: payload.rounds ?? 0, steps: payload.steps ?? 0, startedAt: payload.startedAt ?? startedAt ?? null, endedAt: payload.endedAt, failed: payload.phase === 'failed', runId });
+            }
+            if (payload.phase === 'completed') void appendConclusion(body, runId, payload.phase);
           }
         }
       }
@@ -1004,6 +1044,67 @@ function jobCard(runId) {
     }
   })();
   return card;
+}
+
+/** job 卡终态总计：「共 N 轮 · M 步 · 用时 X」；失败附「重试」按钮（侧栏删除后的唯一入口）。 */
+function renderJobTotals(body, { rounds, steps, startedAt, endedAt, failed, runId }) {
+  const line = el('div', 'job-totals');
+  line.textContent = describeJobSnapshot({ rounds, steps, startedAt, endedAt });
+  body.appendChild(line);
+  if (failed) {
+    const actions = el('div', 'card-actions');
+    const btn = el('button', '', '重试');
+    btn.addEventListener('click', () => void startJobOp('resume', runId));
+    actions.appendChild(btn);
+    body.appendChild(actions);
+  }
+}
+
+/** ops 卡重放：按实时状态渲染（草稿→批准 / 已冻结→执行 / 终态→完成标签 / 查询失败→不渲染）。 */
+async function renderOpsCard(runId, target = timeline) {
+  const plan = await api(`/api/plan/${runId}`);
+  const st = await api(`/api/ops/status/${runId}`);
+  const phase = st.status === 200 ? st.json?.phase : null;
+  const mode = resolveOpsCardState(plan.status === 200, phase);
+  if (mode === 'missing') return;
+  const body = el('div', 'card-body');
+  body.innerHTML = md(`**${runId}**`);
+  if (mode === 'done') {
+    body.appendChild(el('div', 'ops-done', phase === 'failed' ? '已失败 · 可在日志或报告中查看原因' : '已完成'));
+    addCard('ops', `操作 · ${runId}`, body, target);
+    return;
+  }
+  const actions = el('div', 'card-actions');
+  if (mode === 'draft') {
+    const btn = el('button', '', '查看草稿并批准');
+    btn.addEventListener('click', () => void openDraftModal(runId));
+    actions.appendChild(btn);
+  } else {
+    const btn = el('button', 'ok', '执行');
+    btn.addEventListener('click', () => void startJobOp('run', runId));
+    actions.appendChild(btn);
+  }
+  body.appendChild(actions);
+  addCard('ops', `操作 · ${runId}`, body, target);
+}
+
+// ---------------------------------------------------------------- 卡持久化
+// job/操作卡以 kind='card' 事件写进会话 JSONL（刷新/换端重放）；
+// 同一会话同 (cardKind, runId) 只落一张；历史重放时回填集合防重复落盘。
+
+const persistedCards = new Set();
+
+async function persistCard(cardKind, runId) {
+  const chatId = state.chatId;
+  if (!chatId) return;
+  const key = `${cardKind}:${runId}`;
+  if (persistedCards.has(key)) return;
+  persistedCards.add(key);
+  try {
+    await api('/api/chat/events', { method: 'POST', body: { chatId, kind: 'card', payload: { cardKind, runId } } });
+  } catch {
+    // 落盘失败不影响弹卡（下次重放会丢，可接受）
+  }
 }
 
 function scrollBottom() {
@@ -1349,6 +1450,7 @@ async function openChat(chatId, createdAt) {
   state.chatId = chatId;
   state.cursor = null;
   state.shownOpsCards = new Set(); // 换会话后操作卡可重新弹出
+  persistedCards.clear(); // 卡落盘去重按会话隔离（历史重放时回填）
   localStorage.setItem('ersi.lastChatId', chatId); // 刷新恢复当前会话
   syncSessionActive();
   $('#timeline').textContent = '';
@@ -1402,6 +1504,7 @@ function actionCard(runId, title, buttons) {
 }
 
 function approveCard(runId) {
+  void persistCard('ops', runId);
   actionCard(runId, '计划草稿已生成，请核实后批准', [
     { label: '查看草稿并批准', onClick: () => void openDraftModal(runId) },
   ]);
@@ -1417,12 +1520,14 @@ async function maybeOpsCard(runId) {
 }
 
 function runCard(runId) {
+  void persistCard('ops', runId);
   actionCard(runId, '计划已冻结', [
     { label: '执行', cls: 'ok', onClick: () => void startJobOp('run', runId) },
   ]);
 }
 
 function reportCard(runId) {
+  void persistCard('ops', runId);
   const card = addCard('ops', `报告 · ${runId}`, el('div', 'card-body'));
   void appendConclusion(card.querySelector('.card-body'), runId, 'completed');
 }
@@ -1448,6 +1553,7 @@ async function startJobOp(kind, runId) {
       return;
     }
     addBubble('assistant', { delta: `已发起 ${kind}：${runId}` });
+    void persistCard('job', runId); // job 卡进会话历史（刷新后重放续显）
     jobCard(runId);
   } finally {
     state.busy = false;
