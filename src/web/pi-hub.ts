@@ -16,6 +16,8 @@ export type PiSessionLike = {
   subscribe(fn: (e: unknown) => void): () => void;
   dispose(): void;
   isStreaming: boolean;
+  pendingMessageCount: number;
+  clearQueue(): { steering: string[]; followUp: string[] };
   abort(): Promise<void>;
 };
 
@@ -89,17 +91,27 @@ type ChatState = {
   turn: { text: number; tools: number; errors: number; firstError: string; modelId: string; tokens: number };
   /** 本轮是否被用户暂停（pauseChat 置位，下一次 prompt 复位，随 done 事件下发） */
   pausedThisTurn: boolean;
+  /** 本轮是否被用户停止（stopChat 置位，下一次 prompt 复位；中止轮的零输出 settle 不算模型失败） */
+  stoppedThisTurn: boolean;
+  /** 单轮计时起点（done 事件 durationMs 用；每次 prompt 复位） */
+  turnStartedAtMs: number;
+  /** 忙时段记账：空闲→忙起表、忙→空闲清表；跨排队消息不断档（会话行徽标数据源） */
+  busy: { startedAtMs: number; steps: number } | null;
 };
 
 export type PiHub = {
   ensureChat(chatId: string): Promise<PiSessionLike>;
   prompt(chatId: string, text: string): AsyncIterable<WebChatEvent>;
   pauseChat(chatId: string): Promise<boolean>;
+  /** 停止会话：清空排队 + 中止当前轮；只触碰该 chatId，空闲/未知幂等 false */
+  stopChat(chatId: string): Promise<boolean>;
+  /** 忙状态快照（忙时段累计步数与起点）；空闲 → busy:false/steps:0/startedAtMs:null */
+  chatStatus(chatId: string): { busy: boolean; steps: number; startedAtMs: number | null };
   disposeChat(chatId: string): Promise<void>;
 };
 
 /** SDK 事件 → 聊天事件投影；不识别的事件返回 null（前端忽略未知 kind 的扩展性原则）。 */
-function project(event: unknown, toolNames: Map<string, string>, turnTokens: number, paused: boolean): WebChatEvent | null {
+function project(event: unknown, toolNames: Map<string, string>, turnTokens: number, paused: boolean, extras: { steps: number; durationMs: number }): WebChatEvent | null {
   const e = event as {
     type: string;
     assistantMessageEvent?: { type: string; delta?: string };
@@ -142,7 +154,7 @@ function project(event: unknown, toolNames: Map<string, string>, turnTokens: num
   // 完成标记 = agent_settled（整个 agent run 结束）；turn_end 每轮（含工具轮）都会发，不能当完成；
   // done 事件携带本轮 token 总量（message_end usage 求和），前端据此渲染「用量 N tok」行
   if (e.type === 'agent_settled') {
-    return { seq: 0, kind: 'assistant', payload: { delta: '', done: true, tokens: turnTokens, paused: paused === true }, at };
+    return { seq: 0, kind: 'assistant', payload: { delta: '', done: true, tokens: turnTokens, paused: paused === true, steps: extras.steps, durationMs: extras.durationMs }, at };
   }
   return null;
 }
@@ -154,7 +166,7 @@ export function createPiHub(opts: { stateRoot: string; user: string; bindings: P
   function chatState(chatId: string): ChatState {
     let st = chats.get(chatId);
     if (!st) {
-      st = { session: null, buffer: [], waiters: [], done: false, enqueueChain: Promise.resolve(), turn: { text: 0, tools: 0, errors: 0, firstError: '', modelId: '', tokens: 0 }, pausedThisTurn: false };
+      st = { session: null, buffer: [], waiters: [], done: false, enqueueChain: Promise.resolve(), turn: { text: 0, tools: 0, errors: 0, firstError: '', modelId: '', tokens: 0 }, pausedThisTurn: false, stoppedThisTurn: false, turnStartedAtMs: Date.now(), busy: null };
       chats.set(chatId, st);
     }
     return st;
@@ -206,7 +218,10 @@ export function createPiHub(opts: { stateRoot: string; user: string; bindings: P
         if (raw.type === 'message_update' && raw.assistantMessageEvent?.type === 'text_delta') {
           st.turn.text += raw.assistantMessageEvent.delta?.length ?? 0;
         }
-        if (raw.type === 'tool_execution_start') st.turn.tools += 1;
+        if (raw.type === 'tool_execution_start') {
+          st.turn.tools += 1;
+          if (st.busy) st.busy.steps += 1; // 忙时段步数（会话行徽标）
+        }
         if (raw.type === 'message_end') {
           if (raw.message?.stopReason === 'error') st.turn.errors += 1;
           if (!st.turn.firstError && raw.message?.errorMessage) st.turn.firstError = raw.message.errorMessage.slice(0, 300);
@@ -215,7 +230,7 @@ export function createPiHub(opts: { stateRoot: string; user: string; bindings: P
         }
         // 空轮检测：settle 时无任何文本与工具 → 模型服务异常/空回复，必须让用户可见（含真实原因）
         // 暂停的中止轮同样零输出，属预期行为，不报模型失败
-        if (raw.type === 'agent_settled' && st.turn.text === 0 && st.turn.tools === 0 && !st.pausedThisTurn) {
+        if (raw.type === 'agent_settled' && st.turn.text === 0 && st.turn.tools === 0 && !st.pausedThisTurn && !st.stoppedThisTurn) {
           const modelInfo = st.turn.modelId ? `模型 ${st.turn.modelId}` : '模型';
           const cause = st.turn.firstError ? `原因：${st.turn.firstError}` : '原因未知（模型返回为空）';
           const reason = st.turn.errors > 0
@@ -236,10 +251,19 @@ export function createPiHub(opts: { stateRoot: string; user: string; bindings: P
             at: new Date().toISOString(),
           }, false);
         }
-        const projected = project(event, toolNames, st.turn.tokens, st.pausedThisTurn);
+        const projected = project(event, toolNames, st.turn.tokens, st.pausedThisTurn, {
+          steps: st.turn.tools,
+          durationMs: Math.max(0, Date.now() - st.turnStartedAtMs),
+        });
         if (!projected) return;
         const isDone = projected.kind === 'assistant' && (projected.payload as { done?: boolean }).done === true;
         enqueue(st, chatId, projected, isDone);
+        if (isDone) {
+          // settle 快照后归零本轮统计：排队续跑（followUp）的下一轮从头累计，done 事件各自携带本轮步数
+          st.turn = { text: 0, tools: 0, errors: 0, firstError: '', modelId: '', tokens: 0 };
+          // 空闲（无排队）→ 忙时段清表；有排队 → 保持不断档
+          if (!session.isStreaming && session.pendingMessageCount === 0) st.busy = null;
+        }
       });
       st.session = session;
     }
@@ -249,18 +273,21 @@ export function createPiHub(opts: { stateRoot: string; user: string; bindings: P
   async function* prompt(chatId: string, text: string): AsyncIterable<WebChatEvent> {
     const st = chatState(chatId);
     const session = await ensureChat(chatId);
+    // 会话忙（上一轮仍在跑/有排队）：走 SDK followUp 排队语义（本轮结束后自动处理），并给用户可见提示；
+    // 不排队会让 Pi SDK 抛 "Agent is already processing ..." 原始报错。
+    const busy = session.isStreaming === true || session.pendingMessageCount > 0;
     st.done = false;
     st.buffer.length = 0;
-    st.turn = { text: 0, tools: 0, errors: 0, firstError: '', modelId: '', tokens: 0 };
+    if (!busy) st.turn = { text: 0, tools: 0, errors: 0, firstError: '', modelId: '', tokens: 0 }; // 排队不重置：统计归当前执行中的轮次
     st.pausedThisTurn = false;
+    st.stoppedThisTurn = false;
+    st.turnStartedAtMs = Date.now();
+    if (!st.busy) st.busy = { startedAtMs: Date.now(), steps: 0 }; // 空闲→忙起表；排队路径保持不断档
     const userSeq = await appendChatEvent(stateRoot, chatId, user, { kind: 'user', payload: { text } });
     yield { seq: userSeq, kind: 'user', payload: { text }, at: new Date().toISOString() };
 
-    // 会话忙（上一轮仍在跑）：走 SDK followUp 排队语义（本轮结束后自动处理），并给用户可见提示；
-    // 不排队会让 Pi SDK 抛 "Agent is already processing ..." 原始报错。
-    const busy = session.isStreaming === true;
     if (busy) {
-      enqueue(st, chatId, { seq: 0, kind: 'system', payload: { note: '上一轮仍在进行中，本条消息已排队，将在本轮结束后自动处理。' }, at: new Date().toISOString() }, false);
+      enqueue(st, chatId, { seq: 0, kind: 'system', payload: { note: '上一轮仍在进行中，本条消息已排队，将在本轮结束后自动处理。', queued: true }, at: new Date().toISOString() }, false);
     }
 
     const pending = session.prompt(text, busy ? { streamingBehavior: 'followUp' } : undefined)
@@ -280,8 +307,10 @@ export function createPiHub(opts: { stateRoot: string; user: string; bindings: P
       .then(async () => {
         // 兜底：prompt 已结束但 done 标记从未到达（异常路径）→ 结束流，防挂起。
         // 必须先等 enqueue 串行链排空，否则会与事件落盘竞态（buffer 瞬间为空 ≠ 无事件）。
+        // 排队流（busy）不适用：排队 prompt 无立即事件是预期，提前置 done 会把
+        // 正在执行的首轮流一并终止（st.done 是共享的）。
         await st.enqueueChain;
-        if (st.buffer.length === 0 && !st.done) {
+        if (st.buffer.length === 0 && !st.done && !busy) {
           st.done = true;
           flush(st);
         }
@@ -323,5 +352,35 @@ export function createPiHub(opts: { stateRoot: string; user: string; bindings: P
     return true;
   }
 
-  return { ensureChat, prompt, pauseChat, disposeChat };
+  /** 停止会话：清空排队（取消已排队消息）+ 中止当前轮；只触碰该 chatId；空闲/未知幂等 false。 */
+  async function stopChat(chatId: string): Promise<boolean> {
+    const st = chatState(chatId);
+    const session = st.session;
+    if (!session) return false;
+    const busy = session.isStreaming === true || session.pendingMessageCount > 0;
+    if (!busy) return false;
+    const { followUp } = session.clearQueue();
+    st.stoppedThisTurn = true;
+    st.busy = null; // 停止即空闲：清忙时段记账（订阅回调在 settle 时兜底清表）
+    enqueue(st, chatId, {
+      seq: 0,
+      kind: 'system',
+      payload: { note: `会话已停止（已取消排队消息${followUp.length > 0 ? ` ${followUp.length} 条` : ''}），可输入新消息继续。` },
+      at: new Date().toISOString(),
+    }, false);
+    await session.abort();
+    await st.enqueueChain; // 提示事件落盘确定性（前端停止后拉列表/历史可见）
+    return true;
+  }
+
+  /** 忙状态快照：busy = 流式中或排队非空；steps/startedAtMs 为忙时段记账（跨排队不断档）。 */
+  function chatStatus(chatId: string): { busy: boolean; steps: number; startedAtMs: number | null } {
+    const st = chats.get(chatId);
+    if (!st?.session) return { busy: false, steps: 0, startedAtMs: null };
+    const busy = st.session.isStreaming === true || st.session.pendingMessageCount > 0;
+    if (!busy) return { busy: false, steps: 0, startedAtMs: null };
+    return { busy: true, steps: st.busy?.steps ?? 0, startedAtMs: st.busy?.startedAtMs ?? Date.now() };
+  }
+
+  return { ensureChat, prompt, pauseChat, stopChat, chatStatus, disposeChat };
 }

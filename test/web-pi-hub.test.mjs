@@ -40,6 +40,11 @@ function fakeBindings(record) {
           disposed = true;
         },
         isStreaming: false,
+        pendingMessageCount: 0,
+        clearQueue: () => {
+          record.push({ clearQueue: true });
+          return { steering: [], followUp: [] };
+        },
         abort: async () => {
           record.push({ abort: true });
         },
@@ -364,4 +369,167 @@ test('ERSI_CHAT_GUIDE choices protocol: option-card JSON fence contract document
   assert.ok(ERSI_CHAT_GUIDE.includes('recommended'), 'recommended field documented');
   assert.ok(ERSI_CHAT_GUIDE.includes('allowCustom'), 'custom answer field documented');
   assert.ok(ERSI_CHAT_GUIDE.includes('选项卡'), 'frontend rendering behavior documented');
+});
+
+test('stopChat: busy → clearQueue+abort+停止提示事件，返回 true', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'ersi-pihub-stop-'));
+  const record = [];
+  const hub = createPiHub({ stateRoot: root, user: 'admin', bindings: fakeBindings(record) });
+  const session = await hub.ensureChat('chat-1');
+  session.isStreaming = true;
+  const stopped = await hub.stopChat('chat-1');
+  assert.equal(stopped, true);
+  assert.ok(record.some((r) => r && r.clearQueue === true), 'clearQueue called');
+  assert.ok(record.some((r) => r && r.abort === true), 'abort called');
+  const file = join(root, 'web', 'chats', 'admin', 'chat-1.jsonl');
+  const lines = readFileSync(file, 'utf8').trim().split('\n');
+  const last = JSON.parse(lines[lines.length - 1]);
+  assert.equal(last.kind, 'system');
+  assert.ok(last.payload.note.includes('已停止'), 'stop note persisted');
+});
+
+test('stopChat 并发隔离: 停 chat-A 不动 chat-B（B 仍 busy、无 abort 记录）', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'ersi-pihub-stop-iso-'));
+  const record = [];
+  const hub = createPiHub({ stateRoot: root, user: 'admin', bindings: fakeBindings(record) });
+  const a = await hub.ensureChat('chat-a');
+  const b = await hub.ensureChat('chat-b');
+  a.isStreaming = true;
+  b.isStreaming = true;
+  a.clearQueue = () => {
+    record.push({ clearQueue: 'A' });
+    return { steering: [], followUp: [] };
+  };
+  a.abort = async () => {
+    record.push({ abort: 'A' });
+  };
+  b.clearQueue = () => {
+    record.push({ clearQueue: 'B' });
+    return { steering: [], followUp: [] };
+  };
+  b.abort = async () => {
+    record.push({ abort: 'B' });
+  };
+  assert.equal(await hub.stopChat('chat-a'), true);
+  assert.ok(record.some((r) => r && r.clearQueue === 'A'), 'A cleared');
+  assert.ok(record.some((r) => r && r.abort === 'A'), 'A aborted');
+  assert.ok(!record.some((r) => r && r.clearQueue === 'B'), 'B queue untouched');
+  assert.ok(!record.some((r) => r && r.abort === 'B'), 'B not aborted');
+  const bStatus = hub.chatStatus('chat-b');
+  assert.equal(bStatus.busy, true, 'B still busy');
+  // 模拟 SDK abort 后空闲：A 的停止后状态 → 空闲
+  a.isStreaming = false;
+  a.pendingMessageCount = 0;
+  assert.equal(hub.chatStatus('chat-a').busy, false, 'A stopped → idle');
+});
+
+test('stopChat: 空闲/未知 → false，不调 clearQueue/abort', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'ersi-pihub-stop-idle-'));
+  const record = [];
+  const hub = createPiHub({ stateRoot: root, user: 'admin', bindings: fakeBindings(record) });
+  await hub.ensureChat('chat-1'); // isStreaming=false, pendingMessageCount=0
+  assert.equal(await hub.stopChat('chat-1'), false);
+  assert.equal(await hub.stopChat('chat-99'), false, 'unknown chat → false');
+  assert.ok(!record.some((r) => r && (r.clearQueue || r.abort)), 'no stop machinery invoked');
+});
+
+test('stopChat 后排队消息不再续跑: clearQueue 先于 abort，排队文本永不执行', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'ersi-pihub-stop-queue-'));
+  const record = [];
+  const hub = createPiHub({ stateRoot: root, user: 'admin', bindings: fakeBindings(record) });
+  const session = await hub.ensureChat('chat-1');
+  session.prompt = async (text, options) => {
+    if (options?.streamingBehavior) {
+      record.push({ queued: text });
+      return;
+    }
+    record.push({ executed: text });
+    session.emit({ type: 'tool_execution_start', toolName: 'bash', toolCallId: 't1', args: {} }); // 首轮有事件，流不结束
+  };
+  const gen1 = hub.prompt('chat-1', 'first');
+  await gen1.next(); // user 事件
+  await gen1.next(); // 驱动生成器执行 prompt('first')（非排队），返回 tool start
+  session.isStreaming = true; // SDK 进入流式
+  const gen2 = hub.prompt('chat-1', 'second');
+  await gen2.next(); // user 事件
+  await gen2.next(); // 排队提示；prompt('second') 以 followUp 入队
+  assert.ok(record.some((r) => r && r.executed === 'first'), 'first executed normally');
+  assert.ok(record.some((r) => r && r.queued === 'second'), 'second queued via followUp');
+  assert.equal(await hub.stopChat('chat-1'), true);
+  const clearIdx = record.findIndex((r) => r && r.clearQueue === true);
+  const abortIdx = record.findIndex((r) => r && r.abort === true);
+  assert.ok(clearIdx !== -1 && abortIdx !== -1 && clearIdx < abortIdx, 'clearQueue before abort');
+  assert.ok(!record.some((r) => r && r.executed === 'second'), 'queued message never executed');
+  // 收尾：abort 后的 settle 结束两个流
+  session.isStreaming = false;
+  session.emit({ type: 'agent_settled' });
+  const ev1 = [];
+  for await (const ev of gen1) ev1.push(ev);
+  assert.ok(ev1.some((e) => e.kind === 'system' && e.payload.note?.includes('已停止')), 'stop note delivered');
+  assert.ok(ev1.some((e) => e.kind === 'assistant' && e.payload.done), 'turn settles after stop');
+  assert.ok(!ev1.some((e) => e.kind === 'system' && e.payload.error), '停止的中止轮零输出不算模型失败');
+  const ev2 = [];
+  for await (const ev of gen2) ev2.push(ev);
+  assert.ok(!ev2.some((e) => e.kind === 'system' && e.payload.error), 'no error for the stopped queue');
+});
+
+test('chatStatus: 忙时段累计，排队消息到来不断档，空闲清表', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'ersi-pihub-status-'));
+  const record = [];
+  const hub = createPiHub({ stateRoot: root, user: 'admin', bindings: fakeBindings(record) });
+  const session = await hub.ensureChat('chat-1');
+  assert.deepEqual(hub.chatStatus('chat-1'), { busy: false, steps: 0, startedAtMs: null }, 'idle before any prompt');
+  session.prompt = async (text, options) => {
+    if (options?.streamingBehavior) {
+      record.push({ queued: text });
+      return;
+    }
+    session.isStreaming = true; // SDK 进入流式
+    session.emit({ type: 'tool_execution_start', toolName: 'bash', toolCallId: 't1', args: {} });
+  };
+  const gen = hub.prompt('chat-1', 'first');
+  await gen.next(); // user 事件
+  await gen.next(); // 驱动生成器执行 prompt('first') → tool start 事件
+  const s1 = hub.chatStatus('chat-1');
+  assert.equal(s1.busy, true);
+  assert.equal(s1.steps, 1, 'busy 时段累加工具步数');
+  assert.ok(Number.isFinite(s1.startedAtMs), '起表于空闲→忙');
+  // 排队第二条：不断档
+  const gen2 = hub.prompt('chat-1', 'second');
+  await gen2.next(); // user 事件
+  await gen2.next(); // 排队提示
+  const s2 = hub.chatStatus('chat-1');
+  assert.equal(s2.busy, true);
+  assert.equal(s2.steps, 1, '排队到来不归零');
+  // 空闲：settle + 无排队 → 清表
+  session.isStreaming = false;
+  session.pendingMessageCount = 0;
+  session.emit({ type: 'agent_settled' });
+  assert.deepEqual(hub.chatStatus('chat-1'), { busy: false, steps: 0, startedAtMs: null }, 'settle 后清表');
+  // 排空两个流（防悬挂）
+  const ev1 = [];
+  for await (const ev of gen) ev1.push(ev);
+  const ev2 = [];
+  for await (const ev of gen2) ev2.push(ev);
+});
+
+test('done 事件带 steps 与 durationMs；排队提示带 queued:true', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'ersi-pihub-done-'));
+  const record = [];
+  const hub = createPiHub({ stateRoot: root, user: 'admin', bindings: fakeBindings(record) });
+  const session = await hub.ensureChat('chat-1');
+  session.isStreaming = true; // 忙态 → 排队路径
+  session.prompt = async (text, options) => {
+    record.push({ options });
+    session.emit({ type: 'tool_execution_start', toolName: 'bash', toolCallId: 't1', args: {} });
+    session.emit({ type: 'tool_execution_start', toolName: 'read', toolCallId: 't2', args: {} });
+    session.emit({ type: 'agent_settled' });
+  };
+  const events = [];
+  for await (const ev of hub.prompt('chat-1', 'hello')) events.push(ev);
+  const done = events.find((e) => e.kind === 'assistant' && e.payload.done);
+  assert.equal(done.payload.steps, 2, 'done carries tool step count');
+  assert.ok(typeof done.payload.durationMs === 'number' && done.payload.durationMs >= 0, 'done carries duration');
+  const notice = events.find((e) => e.kind === 'system' && e.payload.note);
+  assert.equal(notice.payload.queued, true, 'queue notice carries queued marker');
 });
