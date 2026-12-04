@@ -240,6 +240,8 @@ export type OpsStatusResult = {
   queue: string[];
   rounds: RoundRecord[];
   paused: { reason: 'window' | 'user' } | null;
+  steps: number;
+  finishedAt?: string;
 };
 
 export async function opsStatus(runId?: string): Promise<OpsStatusResult | null> {
@@ -248,7 +250,55 @@ export async function opsStatus(runId?: string): Promise<OpsStatusResult | null>
   if (!dir) return null;
   const state = await loadState(dir);
   if (!state) throw new OpsError(`no state.json in ${dir}`, 2);
-  return { runId: dir.split('/').pop()!, phase: state.phase, round: state.round, step: state.step, queue: state.queue, rounds: state.rounds, paused: state.paused };
+  return { runId: dir.split('/').pop()!, phase: state.phase, round: state.round, step: state.step, queue: state.queue, rounds: state.rounds, paused: state.paused, steps: state.steps, finishedAt: state.finishedAt };
+}
+
+// ---------------------------------------------------------------- pending（web 侧栏恢复入口，只读）
+
+export type PendingRun = {
+  runId: string;
+  kind: 'draft' | 'frozen' | 'active';
+  target: string;
+  mode?: string; // frozen/active：plan.mode
+  phase?: Phase; // active：state.phase（running|paused）
+  candidateIds?: string[]; // draft：md ✅ 行 id
+  updatedAt: number; // run 目录 statSync.mtimeMs
+};
+
+/** 扫描 experiments/，只列未完结 run（draft/frozen/active）；终态与坏目录跳过。 */
+export async function listPendingRuns(llmRsi: string): Promise<PendingRun[]> {
+  const root = experimentsDir(llmRsi);
+  if (!existsSync(root)) return [];
+  const out: PendingRun[] = [];
+  for (const entry of readdirSync(root)) {
+    const dir = join(root, entry);
+    try {
+      if (!statSync(dir).isDirectory()) continue;
+      const draftFile = join(dir, 'candidates.draft.json');
+      const planFile = join(dir, 'plan.json');
+      const updatedAt = statSync(dir).mtimeMs;
+      if (existsSync(draftFile) && !existsSync(planFile)) {
+        const d = readDraft(llmRsi, entry);
+        out.push({ runId: entry, kind: 'draft', target: d.draft.target, candidateIds: d.keptIds, updatedAt });
+        continue;
+      }
+      if (!existsSync(planFile)) continue;
+      const state = await loadState(dir);
+      if (!state || state.phase === 'planned' || state.phase === 'approved') {
+        const plan = readPlan(llmRsi, entry);
+        out.push({ runId: entry, kind: 'frozen', target: plan.target, mode: plan.mode, updatedAt });
+      } else if (state.phase === 'running' || state.phase === 'paused' || state.phase === 'failed') {
+        // failed 也列入：侧栏需给「重试」恢复入口（web resume 仍走浏览器 gate）
+        const plan = readPlan(llmRsi, entry);
+        out.push({ runId: entry, kind: 'active', target: plan.target, mode: plan.mode, phase: state.phase, updatedAt });
+      }
+      // completed → 不列
+    } catch {
+      // 坏目录/损坏 JSON → 跳过，不拖垮整个列表
+    }
+  }
+  out.sort((a, b) => b.updatedAt - a.updatedAt);
+  return out;
 }
 
 export async function opsReport(runId: string): Promise<{ summaryPath: string; paretoPath: string }> {

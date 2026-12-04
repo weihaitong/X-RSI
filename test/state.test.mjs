@@ -19,6 +19,7 @@ const sampleState = {
   pendingConfirm: null,
   rounds: [],
   paused: null,
+  steps: 0,
 };
 
 test('ensureRunDir creates run dir', async () => {
@@ -39,6 +40,25 @@ test('saveState roundtrip', async () => {
 test('loadState missing file returns null', async () => {
   const runDir = await ensureRunDir(freshRunDir(), '20261130-000003-demo');
   assert.equal(await loadState(runDir), null);
+});
+
+test('loadState 旧文件缺 steps/finishedAt → 缺省 0/undefined，不抛错', async () => {
+  const runDir = await ensureRunDir(freshRunDir(), '20261130-000004-demo');
+  const legacy = {
+    runId: 'x',
+    phase: 'paused',
+    round: 1,
+    step: 'filter',
+    queue: [],
+    winsInARow: {},
+    pendingConfirm: null,
+    rounds: [],
+    paused: null,
+  };
+  await atomicWrite(join(runDir, 'state.json'), `${JSON.stringify(legacy)}\n`);
+  const loaded = await loadState(runDir);
+  assert.equal(loaded.steps, 0, 'steps 缺省为 0');
+  assert.equal(loaded.finishedAt, undefined, 'finishedAt 缺省为 undefined');
 });
 
 test('atomicWrite no partial file on failure', async () => {

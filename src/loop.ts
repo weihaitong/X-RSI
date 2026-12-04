@@ -68,6 +68,8 @@ function timeToMin(t: string): number {
 export function windowRemainingMinutes(start: string, end: string, current: number): number | null {
   const startMin = timeToMin(start);
   const endMin = timeToMin(end);
+  // 全天窗口（00:00–24:00）：剩余恒为全天——否则 1440-nowMin 会在深夜把长预算任务误停
+  if (startMin === 0 && endMin === 1440) return 1440;
   const overnight = startMin > endMin;
   const open = overnight ? current >= startMin || current < endMin : current >= startMin && current < endMin;
   if (!open) return null;
@@ -121,7 +123,8 @@ export async function runLoop(opts: {
     warmupMs: opts.deps?.warmupMs ?? 90_000,
     cooldownMs: opts.deps?.cooldownMs ?? 30_000,
   };
-  const env = { LLM_RSI: opts.llmRsiPath };
+  // WBTERM_NO_BRING_TO_FRONT：自动化执行（ersi run/resume）里 wbterm 每次 exec 不把工作区浏览器抢到前台
+  const env = { LLM_RSI: opts.llmRsiPath, WBTERM_NO_BRING_TO_FRONT: '1' };
 
   const call = async (args: string[], timeoutMs = 120_000): Promise<CliResult> => {
     const r = await deps.run({ bin: 'llmrsi', args, runDir: opts.runDir, env, timeoutMs });
@@ -170,8 +173,11 @@ export async function runLoop(opts: {
       pendingConfirm: null,
       rounds: [],
       paused: null,
+      steps: 0,
     };
   state.phase = 'running';
+  // 运行态立即落盘：web job 卡 SSE 依赖 state.json 存活（此前首写要等 baseline 完成后，新鲜 job 会被误判无状态收流）
+  await saveState(opts.runDir, state);
 
   // 每轮重跑 filter（digest + yaml 哈希 + workload 哈希 + 候选复验，零远端动作）
   const verifyFilter = async () => {
@@ -367,7 +373,10 @@ export async function runLoop(opts: {
       };
 
       // 逐步骤（幂等产物存在即跳过；PAUSED → 正常退出，resume 重入当前步骤）
-      if (state.step === 'filter') state.step = 'baseline';
+      if (state.step === 'filter') {
+        state.step = 'baseline';
+        state.steps += 1;
+      }
 
       if (state.step === 'baseline') {
         if (!(await exists(join(roundDir, 'baseline.bench.json')))) {
@@ -375,6 +384,7 @@ export async function runLoop(opts: {
           if (paused) return;
         }
         state.step = 'apply';
+        state.steps += 1;
         await saveState(opts.runDir, state);
       }
 
@@ -395,6 +405,7 @@ export async function runLoop(opts: {
           );
         }
         state.step = terminal ? 'converge' : 'candidate';
+        state.steps += 1;
         await saveState(opts.runDir, state);
       }
 
@@ -407,6 +418,7 @@ export async function runLoop(opts: {
           await sleep(deps.cooldownMs!);
         }
         state.step = 'judge';
+        state.steps += 1;
         await saveState(opts.runDir, state);
       }
 
@@ -490,6 +502,7 @@ export async function runLoop(opts: {
           throw err;
         }
         state.step = 'converge';
+        state.steps += 1;
         await saveState(opts.runDir, state);
       }
 
@@ -525,15 +538,18 @@ export async function runLoop(opts: {
         }
         state.round += 1;
         state.step = 'baseline';
+        state.steps += 1;
         await saveState(opts.runDir, state);
       }
     }
 
     state.phase = 'completed';
     state.paused = null;
+    state.finishedAt = new Date().toISOString();
     await saveState(opts.runDir, state);
   } catch (err) {
     state.phase = 'failed';
+    state.finishedAt = new Date().toISOString();
     await saveState(opts.runDir, state).catch(() => {});
     throw err;
   }

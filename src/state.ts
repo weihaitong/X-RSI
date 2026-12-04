@@ -25,6 +25,10 @@ export type RunState = {
   pendingConfirm: string | null;
   rounds: RoundRecord[];
   paused: { reason: 'window' | 'user' } | null;
+  /** 累计步骤迁移次数（web 详情「总共步骤」数据源；旧文件缺省 0） */
+  steps: number;
+  /** 终态时间戳（completed/failed 落盘时写入；运行中无此字段） */
+  finishedAt?: string;
 };
 
 /** 临时文件 + rename；失败清理 tmp，不留半截文件。 */
@@ -46,11 +50,13 @@ export async function ensureRunDir(root: string, runId: string): Promise<string>
   return dir;
 }
 
-/** 读 state.json；文件不存在 → null。 */
+/** 读 state.json；文件不存在 → null。旧文件缺 steps（新增字段）→ 缺省 0，向后兼容。 */
 export async function loadState(runDir: string): Promise<RunState | null> {
   const file = join(runDir, 'state.json');
   try {
-    return JSON.parse(await readFile(file, 'utf8')) as RunState;
+    const state = JSON.parse(await readFile(file, 'utf8')) as RunState;
+    if (typeof state.steps !== 'number' || !Number.isFinite(state.steps)) state.steps = 0;
+    return state;
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === 'ENOENT') return null;
     throw err;

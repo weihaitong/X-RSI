@@ -25,6 +25,7 @@ function cand(over = {}) {
 function scripted() {
   const entries = [];
   const calls = [];
+  const envs = [];
   return {
     on(when, opts) {
       const e = { when, ...opts, used: false };
@@ -36,12 +37,14 @@ function scripted() {
       if (!e) throw new Error(`unexpected call: ${opts.bin} ${opts.args.join(' ')}`);
       if (!e.reuse) e.used = true;
       calls.push(`${opts.bin} ${opts.args.join(' ')}`);
+      envs.push(opts.env);
       if (e.action) await e.action(opts);
       const stdout = typeof e.stdout === 'function' ? e.stdout(opts) : (e.stdout ?? '');
       const exitCode = typeof e.exitCode === 'function' ? e.exitCode(opts) : (e.exitCode ?? 0);
       return { exitCode, stdout, stderr: '', truncated: e.truncated ?? false, receiptPath: join(opts.runDir, 'logs', 'x.receipt.json') };
     },
     calls,
+    envs,
   };
 }
 
@@ -190,6 +193,24 @@ test('R3a accept path: verdict STRONG_ACCEPT, baseline restored (v1 收敛语义
   assert.ok(s.calls.some((c) => c.startsWith('llmrsi health') && c.includes('--source terminal')), 'health via terminal source');
 });
 
+test('loop 子进程 env 带 WBTERM_NO_BRING_TO_FRONT=1（自动化执行不抢前台）', async () => {
+  const { runDir, plan } = await setupPlan({ confirmRuns: 1 });
+  const s = scripted();
+  benchArm(s, 25.965);
+  benchArm(s, 21.321);
+  applySequence(s);
+  s.on((b, a) => b === 'wbterm' && a[0] === 'exec' && execScriptText(a[1]).includes('restore-baseline'), { stdout: 'ok' });
+  s.on((b, a) => b === 'llmrsi' && a[0] === 'health', { stdout: 'ok' });
+
+  await runLoopSafe({ runDir, plan, auto: true, llmRsiPath: fakeRoot, s });
+
+  assert.ok(s.envs.length > 0, 'loop spawned subprocesses');
+  assert.ok(
+    s.envs.every((e) => e?.WBTERM_NO_BRING_TO_FRONT === '1'),
+    'every loop subprocess must run with the front-gate env (wbterm exec 每次都会抢前台)',
+  );
+});
+
 test('R1 rollback path: judge ROLLBACK → restore from rollback backup + health', async () => {
   const { runDir, plan } = await setupPlan();
   const s = scripted();
@@ -282,6 +303,12 @@ test('window: 21:00–04:00 spans midnight', () => {
   assert.equal(windowRemainingMinutes('21:00', '24:00', 23 * 60), 60);
 });
 
+test('window: 00:00–24:00 全天窗口剩余恒为全天（长预算任务深夜不误停）', () => {
+  assert.equal(windowRemainingMinutes('00:00', '24:00', 22 * 60), 1440);
+  assert.equal(windowRemainingMinutes('00:00', '24:00', 23 * 60 + 59), 1440);
+  assert.equal(windowRemainingMinutes('00:00', '24:00', 0), 1440);
+});
+
 test('window: 20:30 → exit before any remote, state paused(window)', async () => {
   const { runDir, plan } = await setupPlan();
   const s = scripted();
@@ -293,6 +320,23 @@ test('window: 20:30 → exit before any remote, state paused(window)', async () 
   assert.equal(state.phase, 'paused');
   assert.deepEqual(state.paused, { reason: 'window' });
   assert.equal(s.calls.length, 0);
+});
+
+test('loop 步骤迁移累加 steps；终态写 finishedAt', async () => {
+  const { runDir, plan } = await setupPlan({ confirmRuns: 1 });
+  const s = scripted();
+  benchArm(s, 25.965);
+  benchArm(s, 21.321);
+  applySequence(s);
+  s.on((b, a) => b === 'wbterm' && a[0] === 'exec' && execScriptText(a[1]).includes('restore-baseline'), { stdout: 'ok' });
+  s.on((b, a) => b === 'llmrsi' && a[0] === 'health', { stdout: 'ok' });
+
+  await runLoopSafe({ runDir, plan, auto: true, llmRsiPath: fakeRoot, s });
+
+  const state = await loadState(runDir);
+  // 单轮 ACCEPT 路径迁移 6 次：filter→baseline→apply→candidate→judge→converge→baseline(轮推进后队列空退出)
+  assert.equal(state.steps, 6, '每处步骤迁移点自增');
+  assert.ok(typeof state.finishedAt === 'string' && !Number.isNaN(Date.parse(state.finishedAt)), 'finishedAt 为可解析 ISO 时间');
 });
 
 test('resume at candidate: idempotent artifacts skipped', async () => {
@@ -311,7 +355,7 @@ test('resume at candidate: idempotent artifacts skipped', async () => {
     writeFileSync(join(roundDir, `baseline.${frame}.metrics.json`), JSON.stringify(metricsFrame));
     writeFileSync(join(roundDir, `baseline.${frame}.raw.prom`), promFrame(0, frame === 'start' ? 0 : 100));
   }
-  const state = { runId: 'r1', phase: 'paused', round: 1, step: 'candidate', queue: ['c1'], winsInARow: {}, pendingConfirm: null, rounds: [], paused: null };
+  const state = { runId: 'r1', phase: 'paused', round: 1, step: 'candidate', queue: ['c1'], winsInARow: {}, pendingConfirm: null, rounds: [], paused: null, steps: 5 };
   writeFileSync(join(runDir, 'state.json'), JSON.stringify(state));
 
   const s = scripted();
@@ -325,6 +369,7 @@ test('resume at candidate: idempotent artifacts skipped', async () => {
   assert.equal(st.phase, 'completed');
   assert.ok(!s.calls.some((c) => c.includes('apply')), 'apply skipped on resume');
   assert.equal(s.calls.filter((c) => c.includes('bench plan')).length, 1, 'baseline arm skipped on resume');
+  assert.equal(st.steps, 8, 'resume 续跑继续累加不重计（candidate→judge→converge→baseline 三次迁移）');
 });
 
 test('resume at converge: verdict reloaded from judge.json, not lost', async () => {
@@ -472,4 +517,39 @@ test('injectEmulatorArgs: pure injection into emulator line', async () => {
   assert.equal(injectEmulatorArgs(src, ['--multiplier', '1.55', '--agent']), 'nohup python3 ./emul.py --multiplier 1.55 --agent -m x -s 1.0 > log 2>&1 &');
   assert.equal(injectEmulatorArgs('echo no-emulator', ['--x']), 'echo no-emulator', 'no match → unchanged');
   assert.equal(injectEmulatorArgs(src, []), src, 'empty args → unchanged');
+});
+
+test('state.json persisted as running at loop start (web job-card liveness)', async () => {
+  const { runDir, plan } = await setupPlan();
+  const s = scripted();
+  let sawRunning = false;
+  // 自定义 gate 条目先注册、先命中：gate 位于 baseline 臂内、saveState(378) 之前
+  s.on((b, a) => b === 'llmrsi' && a[0] === 'gate', {
+    stdout: 'ok',
+    action: async () => {
+      assert.ok(existsSync(join(runDir, 'state.json')), 'state.json exists before baseline arm completes');
+      const st = await loadState(runDir);
+      assert.equal(st.phase, 'running');
+      sawRunning = true;
+    },
+  });
+  benchArm(s, 25.965);
+  applySequence(s, 'ROLLED-BACK'); // 应用回滚 → 跳过候选臂，循环正常收尾（无窗口纠缠）
+  await runLoopSafe({ runDir, plan, auto: true, llmRsiPath: fakeRoot, s });
+  assert.ok(sawRunning, 'gate assertions actually executed (guard against vacuous pass)');
+});
+
+test('resume failed run: failed → running 落盘并走完（侧栏「重试」路径）', async () => {
+  const { runDir, plan } = await setupPlan();
+  writeFileSync(
+    join(runDir, 'state.json'),
+    JSON.stringify({ runId: 'r1', phase: 'failed', round: 1, step: 'baseline', queue: ['c1'], winsInARow: {}, pendingConfirm: null, rounds: [], paused: { reason: 'window' } }),
+  );
+  const s = scripted();
+  benchArm(s, 25.965);
+  applySequence(s, 'ROLLED-BACK');
+  await runLoopSafe({ runDir, plan, auto: true, llmRsiPath: fakeRoot, s });
+  const state = await loadState(runDir);
+  assert.equal(state.phase, 'completed');
+  assert.equal(state.rounds[0].verdict, 'ROLLBACK');
 });
