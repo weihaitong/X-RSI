@@ -109,89 +109,7 @@ function loadSidebarPrefs() {
     $('#sidebar').style.width = `${Math.min(SIDEBAR_MAX, Math.max(SIDEBAR_MIN, w))}px`;
   }
   if (localStorage.getItem('ersi.sidebarHidden') === '1') setSidebarHidden(true);
-  if (localStorage.getItem('ersi.runsOpen') === '1') $('#runs').open = true;
 }
-
-// ---------------------------------------------------------------- 侧栏「运行」恢复入口
-// 只读 pending 列表（待批准/待执行/执行中/已暂停）；按钮复用现有批准弹窗与 startJobOp（HMAC 门不变）。
-
-const RUN_BADGE = {
-  draft: { text: '待批准', cls: 'run-badge draft' },
-  frozen: { text: '待执行', cls: 'run-badge frozen' },
-  active: { text: '执行中', cls: 'run-badge active' },
-};
-
-async function refreshRuns() {
-  const list = $('#runs-list');
-  const badge = $('#runs-badge');
-  if (!list || !badge) return;
-  let json = null;
-  try {
-    const res = await api('/api/ops/pending');
-    json = res.status === 200 ? res.json : null;
-  } catch {
-    json = null;
-  }
-  if (!json || !Array.isArray(json.runs)) {
-    list.textContent = '';
-    badge.classList.add('hidden');
-    return;
-  }
-  renderRunsSidebar(json.runs);
-}
-
-function renderRunsSidebar(runs) {
-  const list = $('#runs-list');
-  const badge = $('#runs-badge');
-  list.textContent = '';
-  for (const r of runs) {
-    const row = el('li', 'run-row');
-    const id = el('span', 'run-id', r.runId);
-    if (r.kind === 'draft') {
-      id.classList.add('clickable');
-      id.addEventListener('click', () => void openDraftModal(r.runId));
-    } else if (r.kind === 'frozen') {
-      id.classList.add('clickable');
-      id.addEventListener('click', () => {
-        if (typeof openPlanModal === 'function') void openPlanModal(r.runId); // Task 4 提供
-      });
-    }
-    const meta = RUN_BADGE[r.kind] ?? RUN_BADGE.active;
-    const badgeText =
-      r.kind === 'active' && r.phase === 'paused' ? '已暂停'
-      : r.kind === 'active' && r.phase === 'failed' ? '已失败'
-      : meta.text;
-    row.appendChild(id);
-    row.appendChild(el('span', meta.cls, badgeText));
-    const actions = el('span', 'run-actions');
-    if (r.kind === 'draft') {
-      const btn = el('button', '', '查看并批准');
-      btn.addEventListener('click', () => void openDraftModal(r.runId));
-      actions.appendChild(btn);
-    } else if (r.kind === 'frozen') {
-      const btn = el('button', 'ok', '执行');
-      btn.addEventListener('click', () => void startJobOp('run', r.runId));
-      actions.appendChild(btn);
-    } else if (r.phase === 'paused' || r.phase === 'failed') {
-      const btn = el('button', '', r.phase === 'failed' ? '重试' : '续跑');
-      btn.addEventListener('click', () => void startJobOp('resume', r.runId));
-      actions.appendChild(btn);
-    }
-    row.appendChild(actions);
-    list.appendChild(row);
-  }
-  const count = runs.filter((r) => r.kind === 'draft' || r.kind === 'frozen').length;
-  if (count > 0) {
-    badge.textContent = String(count);
-    badge.classList.remove('hidden');
-  } else {
-    badge.classList.add('hidden');
-  }
-}
-
-$('#runs').addEventListener('toggle', () => {
-  localStorage.setItem('ersi.runsOpen', $('#runs').open ? '1' : '0');
-});
 
 $('#toggle-sidebar').addEventListener('click', () => setSidebarHidden(true));
 $('#show-sidebar').addEventListener('click', () => setSidebarHidden(false));
@@ -239,7 +157,6 @@ $('#login-form').addEventListener('submit', async (e) => {
   $('#login').classList.add('hidden');
   $('#app').classList.remove('hidden');
   await loadSessions();
-  void refreshRuns(); // 登录后同步「运行」侧栏
 });
 
 // ---------------------------------------------------------------- 会话列表
@@ -253,6 +170,26 @@ async function loadSessions() {
   fullSessionList = json;
   renderSessionList(sessionListExpanded ? json : json.slice(0, 10));
   updateShowMore();
+  syncBusyPolling();
+}
+
+// ---------------------------------------------------------------- 忙会话轮询
+// 有任一 busy 会话时每 5s 重拉会话列表（徽标步数/耗时实时推进）；全空闲停止轮询。
+
+let busyPollTimer = null;
+
+function syncBusyPolling() {
+  const anyBusy = fullSessionList.some((c) => c.busy);
+  if (anyBusy) {
+    if (busyPollTimer) return; // 已在轮询
+    busyPollTimer = setTimeout(async () => {
+      busyPollTimer = null;
+      await loadSessions();
+    }, 5000);
+  } else if (busyPollTimer) {
+    clearTimeout(busyPollTimer);
+    busyPollTimer = null;
+  }
 }
 
 /** 展开/收起切换按钮：全量 ↔ 最近 10 条，同一按钮双向切换。 */
@@ -312,6 +249,21 @@ function renderSessionList(list) {
     time.dateTime = c.updatedAt;
     time.title = formatExactSessionTime(c.updatedAt);
     li.appendChild(time);
+    // 忙会话：进行中徽标（步数+耗时）+ ⏹ 停止按钮（刷新后依然有入口）
+    if (c.busy) {
+      const badge = el('span', 'session-badge');
+      const secs = Number.isFinite(c.startedAtMs) ? Math.max(1, Math.round((Date.now() - c.startedAtMs) / 1000)) : 0;
+      badge.textContent = `进行中 · ${c.steps ?? 0} 步 · ${formatDuration(secs)}`;
+      li.appendChild(badge);
+      const stop = el('button', 'session-stop', '⏹');
+      stop.type = 'button';
+      stop.title = '停止本会话';
+      stop.addEventListener('click', (e) => {
+        e.stopPropagation();
+        void stopSession(c.chatId);
+      });
+      li.appendChild(stop);
+    }
     const more = el('button', 'session-more', '⋯');
     more.type = 'button';
     more.title = '更多操作';
@@ -488,10 +440,21 @@ window.addEventListener('keydown', (e) => {
 function resetToNewChat() {
   state.chatId = null;
   state.cursor = null;
+  localStorage.removeItem('ersi.lastChatId'); // 新对话：不再恢复旧会话
   $('#timeline').textContent = '';
   $('#load-earlier').classList.add('hidden');
   syncSessionActive();
   updateEmptyState(); // 时间线已清空 → 显示品牌空态（图标 + 愿景）
+}
+
+/** 停止会话（只作用于该 chatId）：POST /api/chat/stop，成功后刷新会话列表清徽标。 */
+async function stopSession(chatId) {
+  const { status } = await api('/api/chat/stop', { method: 'POST', body: { chatId } });
+  if (status !== 200) {
+    addBubble('system', { error: `停止失败 ${status}` });
+    return;
+  }
+  await loadSessions();
 }
 
 function nowHHMM(iso) {
@@ -684,7 +647,8 @@ function finishTurn(payload = {}, target = timeline, at) {
   turnDone = true;
   const endMs = at ? Date.parse(at) : Date.now();
   const secs = Math.max(1, Math.round(((Number.isFinite(endMs) ? endMs : Date.now()) - turnStartedAt) / 1000));
-  const label = payload.paused ? `已暂停 · 用时 ${formatDuration(secs)}` : `本轮结束 · 用时 ${formatDuration(secs)}`;
+  const steps = typeof payload.steps === 'number' ? ` · 共 ${payload.steps} 步` : '';
+  const label = payload.paused ? `已暂停 · 用时 ${formatDuration(secs)}` : `本轮结束${steps} · 用时 ${formatDuration(secs)}`;
   if (anyToolStarted && toolGroup && toolGroup.target === target) {
     toolGroup.details.open = false; // 收拢隐藏思考与行动过程
     toolGroup.label.textContent = label;
@@ -798,6 +762,17 @@ function addBubble(kind, payload, target = timeline, at) {
     } else {
       body.innerHTML = md(payload.note ?? '');
       div.classList.add('note');
+      // 排队提示：附「停止本会话」（中止当前轮 + 取消排队消息）
+      if (payload.queued) {
+        const actions = el('div', 'card-actions');
+        const btn = el('button', 'secondary', '停止本会话');
+        btn.addEventListener('click', () => {
+          const chatId = state.streamingChatId ?? state.chatId;
+          if (chatId) void stopSession(chatId);
+        });
+        actions.appendChild(btn);
+        div.appendChild(actions);
+      }
     }
     div.dataset.open = '0';
   }
@@ -1021,7 +996,6 @@ function jobCard(runId) {
           if ((payload.phase === 'completed' || payload.phase === 'failed') && !body.dataset.conclusionShown) {
             body.dataset.conclusionShown = '1';
             void appendConclusion(body, runId, payload.phase);
-            void refreshRuns();
           }
         }
       }
@@ -1078,6 +1052,7 @@ async function maybeOpenUrl(text) {
     });
     if (status === 200 && json.chatId) {
       state.chatId = json.chatId;
+      localStorage.setItem('ersi.lastChatId', json.chatId);
       await loadSessions();
     }
   } catch {
@@ -1159,6 +1134,7 @@ async function send() {
       if (kind === 'system' && payload.chatId) {
         state.chatId = payload.chatId;
         state.streamingChatId = payload.chatId;
+        localStorage.setItem('ersi.lastChatId', payload.chatId);
         syncSessionActive();
         continue;
       }
@@ -1200,7 +1176,6 @@ async function send() {
   }
   setStreaming(false);
   await loadSessions();
-  void refreshRuns(); // 每轮结束同步「运行」侧栏
 }
 
 $('#input').addEventListener('input', () => {
@@ -1374,6 +1349,7 @@ async function openChat(chatId, createdAt) {
   state.chatId = chatId;
   state.cursor = null;
   state.shownOpsCards = new Set(); // 换会话后操作卡可重新弹出
+  localStorage.setItem('ersi.lastChatId', chatId); // 刷新恢复当前会话
   syncSessionActive();
   $('#timeline').textContent = '';
   const { status, json } = await api(`/api/chat/sessions/${chatId}/messages?limit=50&minTurns=3`);
@@ -1386,7 +1362,6 @@ async function openChat(chatId, createdAt) {
   renderHistory(json);
   updateEmptyState();
   $('#load-earlier').classList.toggle('hidden', !json.hasMore);
-  void refreshRuns();
 }
 
 function renderHistory(page) {
@@ -1474,7 +1449,6 @@ async function startJobOp(kind, runId) {
     }
     addBubble('assistant', { delta: `已发起 ${kind}：${runId}` });
     jobCard(runId);
-    void refreshRuns();
   } finally {
     state.busy = false;
   }
@@ -1537,7 +1511,6 @@ $('#modal-confirm').addEventListener('click', async () => {
       addBubble('assistant', { delta: `已冻结：${res.json.digest} · 模式 ${res.json.mode} · 窗口 ${res.json.window.start}–${res.json.window.end}` });
       state.runId = d.runId;
       runCard(d.runId); // 冻结完成 → 情境卡给出「执行」
-      void refreshRuns();
     } else if (res.status === 409) {
       // 内容绑定失效：草稿在渲染后被改 → 重取重渲染强制重新确认
       await openDraftModal(d.runId);
@@ -1558,7 +1531,12 @@ $('#modal-confirm').addEventListener('click', async () => {
   if (status === 200) {
     $('#app').classList.remove('hidden');
     await loadSessions();
-    void refreshRuns();
+    // 刷新恢复：自动重新打开上次查看的会话（busy 状态由会话列表徽标 + ⏹ 入口承接）
+    const last = localStorage.getItem('ersi.lastChatId');
+    if (last) {
+      const meta = fullSessionList.find((c) => c.chatId === last);
+      void openChat(last, meta?.createdAt);
+    }
   } else {
     showLogin();
   }

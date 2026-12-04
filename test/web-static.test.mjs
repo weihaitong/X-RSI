@@ -506,10 +506,9 @@ test('static contract: 状态查询在原会话弹出执行/批准卡（runId= �
   assert.ok(js.includes('shownOpsCards'), 'per-session dedupe');
 });
 
-test('static contract: failed 恢复入口（重试）与单选点击即提交', () => {
+test('static contract: 重试按钮与单选点击即提交（failed 徽标随侧栏移除，重试入口在会话内）', () => {
   const js = readFileSync(join(staticDir, 'chat.js'), 'utf8');
-  assert.ok(js.includes('已失败'), 'failed badge label');
-  assert.ok(js.includes("'重试'"), 'retry button label');
+  assert.ok(js.includes("'重试'"), 'retry button label (in-session error retry; job card retry added in card task)');
   assert.ok(js.includes('submit.click()'), 'single-select option click submits directly');
 });
 
@@ -566,4 +565,17 @@ test('折叠箭头统一: CSS content \'>\' + rotate 90°，无 #runs 残留规�
   assert.ok(!css.includes('#runs'), 'no #runs rules left');
   assert.ok((css.match(/content:\s*'>'/g) ?? []).length >= 3, 'all details arrows share the glyph (history/conclusion/tool group)');
   assert.ok(css.includes('rotate(90deg)'), 'open state rotates arrow');
+});
+
+test('chat.js: 侧栏运行相关符号已删除，停止/恢复/徽标标记齐备', () => {
+  const js = readFileSync(join(staticDir, 'chat.js'), 'utf8');
+  assert.ok(!js.includes('refreshRuns'), 'refreshRuns removed');
+  assert.ok(!js.includes('renderRunsSidebar'), 'renderRunsSidebar removed');
+  assert.ok(!js.includes('RUN_BADGE'), 'RUN_BADGE removed');
+  assert.ok(!js.includes('runsOpen'), 'runsOpen removed');
+  assert.ok(js.includes('ersi.lastChatId'), 'lastChatId persisted for reload restore');
+  assert.ok(js.includes('/api/chat/stop'), 'stop endpoint used');
+  assert.ok(js.includes('停止本会话'), 'queued notice stop button');
+  assert.ok(js.includes('进行中 · '), 'busy badge text');
+  assert.ok(js.includes('payload.steps'), 'turn footer step count');
 });
