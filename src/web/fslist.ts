@@ -21,7 +21,7 @@ export async function listRepoFiles(
     if (out.length >= limit) break;
     const matched: string[] = [];
     async function walk(dir: string, rel: string): Promise<void> {
-      if (matched.length >= limit || ++visited > MAX_VISITED) return;
+      if (++visited > MAX_VISITED) return;
       let entries;
       try {
         entries = await readdir(dir, { withFileTypes: true });
@@ -30,7 +30,6 @@ export async function listRepoFiles(
       }
       entries.sort((a, b) => a.name.localeCompare(b.name));
       for (const ent of entries) {
-        if (matched.length >= limit) return;
         if (ent.name.startsWith('.')) continue; // 隐藏文件/目录（含 .git）
         if (ent.isSymbolicLink()) continue; // 不跟进，防列表逃出仓库边界
         if (ent.isDirectory()) {

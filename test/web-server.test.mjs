@@ -799,3 +799,14 @@ test('fs list: prefix before substring, cap 50, empty q returns candidates, long
   assert.equal(r3.status, 200);
   assert.equal(r3.json.files.length, 0);
 });
+
+test('fs list: exact prefix match not crowded out by earlier substring matches', async () => {
+  const { srv, secrets, llmRoot } = await startServer();
+  writeFileSync(join(llmRoot, 'needle.txt'), 'x');
+  mkdirSync(join(llmRoot, 'aaa'), { recursive: true });
+  for (let i = 0; i < 60; i++) writeFileSync(join(llmRoot, 'aaa', `needle-f${String(i).padStart(2, '0')}.txt`), 'x');
+  const cookie = await loginCookie(srv, secrets);
+  const r = await req(`${srv.url}/api/fs?q=needle`, { cookie });
+  const llm = r.json.files.filter((f) => f.repo === 'llm-rsi').map((f) => f.path);
+  assert.equal(llm[0], 'needle.txt');
+});

@@ -525,7 +525,7 @@ test('input menu: @ file picker wired to /api/fs with debounce and keyboard guar
   assert.ok(js.includes('inputMenu.open'), 'Enter guard checks menu before send');
   assert.ok(js.includes('FS_DEBOUNCE_MS') && js.includes('= 150'), 'debounce constant 150ms');
   assert.ok(js.includes('AbortController'), 'stale fetch cancelled');
-  assert.ok(js.includes('ArrowDown') && js.includes('ArrowUp'), 'keyboard navigation');
+  assert.ok(js.includes('menuKeyAction'), 'keyboard decision wired via pure helper (unit-tested in web-input-menu.test.mjs)');
   assert.ok(js.includes('replaceInputWord'), 'word replacement helper');
   assert.ok(js.split('closeInputMenu').length - 1 >= 3, 'closed on definition/outside-click/select');
 });

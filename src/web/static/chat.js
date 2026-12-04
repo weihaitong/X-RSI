@@ -1,6 +1,7 @@
 // E-RSI Web 操作台前端：chat 时间线 + 工具卡 + 批准流（内容绑定）+ job 进度卡。
 // 无框架无构建：原生 ES module；markdown 用 vendored marked + DOMPurify（XSS 消毒）。
 import { formatDuration, formatTokens } from './fmt.js';
+import { menuKeyAction, statusSummary, resumeCommandText, fileRefFor } from './input-menu.js';
 /* global marked, DOMPurify */
 
 const $ = (sel) => document.querySelector(sel);
@@ -1110,8 +1111,10 @@ async function pauseChat() {
 }
 
 async function send() {
-  const text = $('#input').value.trim();
+  let text = $('#input').value.trim();
   if (!text || state.streaming) return;
+  const resume = resumeCommandText(text);
+  if (resume) text = resume; // /resume <runId> 直输 → 既有「继续执行 <runId>」意图流
   if (await maybeOpenUrl(text)) {
     $('#input').value = '';
     updateSendState();
@@ -1209,27 +1212,26 @@ $('#send').addEventListener('click', () => {
   else void send();
 });
 $('#input').addEventListener('keydown', (e) => {
-  // 面板打开时：Enter/Tab 选中、方向键移动、Esc 关闭——一律不得落入 Enter 发送分支
+  // 面板打开时：Enter/Tab 选中、方向键移动、Esc 关闭；无可选项（无匹配/加载中）或 Shift+Enter → 放行
   if (inputMenu.open) {
-    if (e.key === 'Enter' || e.key === 'Tab') {
+    const action = menuKeyAction(inputMenu, e.key, e.shiftKey);
+    if (action === 'select') {
       e.preventDefault();
       selectInputMenu(inputMenu.active);
       return;
     }
-    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+    if (action === 'move-down' || action === 'move-up') {
       e.preventDefault();
-      const n = inputMenu.items.length;
-      if (n) {
-        inputMenu.active = e.key === 'ArrowDown' ? Math.min(inputMenu.active + 1, n - 1) : Math.max(inputMenu.active - 1, 0);
-        renderInputMenu();
-      }
+      inputMenu.active = action === 'move-down' ? Math.min(inputMenu.active + 1, inputMenu.items.length - 1) : Math.max(inputMenu.active - 1, 0);
+      renderInputMenu();
       return;
     }
-    if (e.key === 'Escape') {
+    if (action === 'close') {
       e.preventDefault();
       closeInputMenu();
       return;
     }
+    if (e.key === 'Enter' && !e.shiftKey) closeInputMenu(); // 无可选中的项：关面板，落入发送
   }
   if (e.key === 'Enter' && !e.shiftKey) {
     e.preventDefault();
@@ -1273,7 +1275,7 @@ function triggerInputMenu() {
       fsAbort = ctrl;
       const { json } = await api('/api/fs?q=' + encodeURIComponent(q), { signal: ctrl.signal });
       if (!inputMenu.open || inputMenu.mode !== 'file' || inputMenu.q !== q) return; // 过期响应丢弃
-      inputMenu.items = (json?.files ?? []).map((f) => ({ label: f.path, sub: f.repo, value: f.path }));
+      inputMenu.items = (json?.files ?? []).map((f) => ({ label: f.path, sub: f.repo, value: f.path, repo: f.repo }));
       if (!inputMenu.items.length) inputMenu.items = [{ label: '无匹配文件', disabled: true }];
       inputMenu.active = 0;
       renderInputMenu();
@@ -1316,7 +1318,7 @@ function selectInputMenu(i) {
   const item = inputMenu.items[i];
   if (!item || item.disabled) return;
   if (inputMenu.mode === 'file') {
-    replaceInputWord('`' + item.value + '`'); // 反引号包路径，模型靠 read 工具自行读取
+    replaceInputWord('`' + fileRefFor({ repo: item.repo, path: item.value }) + '`'); // 反引号包路径，模型靠 read 工具自行读取
   } else if (inputMenu.mode === 'cmd') {
     void runCmd(item.value);
   }
@@ -1325,11 +1327,15 @@ function selectInputMenu(i) {
 /** 快捷命令分发（纯客户端，不发消息给模型）：status 出状态气泡、new 重置会话、resume 填模板、help 出说明。 */
 async function runCmd(cmd) {
   if (cmd === '/status') {
-    const { json } = await api('/api/ops/pending');
-    const runs = json?.runs ?? [];
-    const count = (k) => runs.filter((r) => r.kind === k).length;
-    addBubble('system', { note: `**运行状态**：草稿 ${count('draft')} · 已冻结 ${count('frozen')} · 执行中 ${count('active')} · 已失败 ${count('failed')}` });
-    replaceInputWord('');
+    try {
+      const { status, json } = await api('/api/ops/pending');
+      if (status !== 200) throw new Error(`状态查询失败 ${status}`);
+      addBubble('system', { note: statusSummary(json?.runs) });
+    } catch (err) {
+      addBubble('system', { error: err instanceof Error ? err.message : '状态查询失败' });
+    } finally {
+      replaceInputWord('');
+    }
     return;
   }
   if (cmd === '/new') {
