@@ -5,7 +5,7 @@ import { spawn } from 'node:child_process';
 import { mkdtempSync, mkdirSync, writeFileSync, existsSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { acquireOpLock, releaseOpLock, startJob, tailJobLog, reattachJobs, jobPhase } from '../src/web/jobs.ts';
+import { acquireOpLock, releaseOpLock, startJob, tailJobLog, reattachJobs, jobPhase, markJobEnded } from '../src/web/jobs.ts';
 import { loadWebIndex } from '../src/web/webstate.ts';
 
 const repoRoot = resolve(import.meta.dirname, '..');
@@ -162,4 +162,42 @@ test('jobPhase reads state.json phase; missing → null', async () => {
   writeFileSync(join(fake, 'experiments', 'r1', 'state.json'), JSON.stringify({ phase: 'running' }));
   assert.equal(await jobPhase('r1'), 'running');
   assert.equal(await jobPhase('missing'), null);
+});
+
+test('markJobEnded: 写 index job meta endedAt；已有 endedAt 幂等不覆盖；未知 job 不抛错', async () => {
+  const root = tmpRoot();
+  const { saveWebIndex, loadWebIndex } = await import('../src/web/webstate.ts');
+  const idx0 = await loadWebIndex(root);
+  idx0.jobs.push({ runId: 'r1', kind: 'run', pid: 12345, startedAt: '2026-12-04T00:00:00Z' });
+  await saveWebIndex(root, idx0);
+  await markJobEnded(root, 'r1', '2026-12-04T01:00:00Z');
+  const idx = await loadWebIndex(root);
+  assert.equal(idx.jobs[0].endedAt, '2026-12-04T01:00:00Z');
+  await markJobEnded(root, 'r1', '2026-12-04T02:00:00Z'); // 幂等：不覆盖
+  const idx2 = await loadWebIndex(root);
+  assert.equal(idx2.jobs[0].endedAt, '2026-12-04T01:00:00Z', 'idempotent');
+  await markJobEnded(root, 'nope'); // 未知 job：不抛错
+  const idx3 = await loadWebIndex(root);
+  assert.equal(idx3.jobs.length, 1);
+});
+
+test('reattachJobs: 死 pid 终态且 state.json 有 finishedAt → endedAt=finishedAt；无 finishedAt → 回退 now', async () => {
+  const root = tmpRoot();
+  const fake = fakeLlmRsi();
+  process.env.ERSI_LLM_RSI = fake;
+  writePlan(fake, 'r1');
+  const pid = await deadPid();
+  await startJob(root, { runId: 'r1', kind: 'run', auto: true, spawnImpl: fakeSpawn([], pid) });
+  writeFileSync(join(fake, 'experiments', 'r1', 'state.json'), JSON.stringify({ runId: 'r1', phase: 'completed', finishedAt: '2026-12-04T03:00:00.000Z' }));
+  writePlan(fake, 'r2');
+  const idx0 = await loadWebIndex(root);
+  idx0.jobs.push({ runId: 'r2', kind: 'run', pid: await deadPid(), startedAt: new Date().toISOString() });
+  const { saveWebIndex } = await import('../src/web/webstate.ts');
+  await saveWebIndex(root, idx0);
+  writeFileSync(join(fake, 'experiments', 'r2', 'state.json'), JSON.stringify({ runId: 'r2', phase: 'failed' }));
+  const metas = await reattachJobs(root);
+  const r1 = metas.find((j) => j.runId === 'r1');
+  assert.equal(r1.endedAt, '2026-12-04T03:00:00.000Z', 'endedAt 以 state.finishedAt 为准');
+  const r2 = metas.find((j) => j.runId === 'r2');
+  assert.ok(r2.endedAt, '无 finishedAt → 回退 now');
 });

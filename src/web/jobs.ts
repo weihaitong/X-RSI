@@ -22,13 +22,20 @@ function lockFile(stateRoot: string): string {
   return join(stateRoot, 'web', 'op.lock');
 }
 
-function pidAlive(pid: number): boolean {
+export function pidAlive(pid: number): boolean {
   try {
     process.kill(pid, 0);
     return true;
   } catch {
     return false;
   }
+}
+
+/** 该 runId 是否有存活 job（pid 活且未 endedAt）——SSE 存活期判定与 pending 覆盖用。 */
+export async function liveJobFor(stateRoot: string, runId: string): Promise<boolean> {
+  const index = await loadWebIndex(stateRoot);
+  const job = index.jobs.find((j) => j.runId === runId && !j.endedAt);
+  return job ? pidAlive(job.pid) : false;
 }
 
 export async function acquireOpLock(
@@ -116,22 +123,34 @@ export async function tailJobLog(stateRoot: string, runId: string, sinceBytes: n
   return { delta, size: buf.length };
 }
 
+/** 终态回写 job meta endedAt（幂等：已有 endedAt 不覆盖）；未知 job 静默跳过。 */
+export async function markJobEnded(stateRoot: string, runId: string, endedAt?: string): Promise<void> {
+  const index = await loadWebIndex(stateRoot);
+  const job = index.jobs.find((j) => j.runId === runId && !j.endedAt);
+  if (!job) return;
+  job.endedAt = endedAt ?? new Date().toISOString();
+  await saveWebIndex(stateRoot, index);
+}
+
 export async function jobPhase(runId: string): Promise<Phase | null> {
   const dir = join(experimentsDir(resolveLlmRsiPath()), runId);
   const state = await loadState(dir);
   return state?.phase ?? null;
 }
 
-/** web 重启后重挂：死 pid 的 job 按 state.json 终态补 endedAt/phase；活 pid 保留；清死锁。 */
+/** web 重启后重挂：死 pid 的 job 按 state.json 终态补 endedAt/phase；活 pid 保留；清死锁。
+ *  endedAt 以 state.json finishedAt 为准（真实终态时刻），无 finishedAt 回退 now。 */
 export async function reattachJobs(stateRoot: string) {
   const index = await loadWebIndex(stateRoot);
   let changed = false;
   for (const job of index.jobs) {
     if (job.endedAt) continue;
     if (pidAlive(job.pid)) continue;
-    const phase = await jobPhase(job.runId);
+    const dir = join(experimentsDir(resolveLlmRsiPath()), job.runId);
+    const st = await loadState(dir);
+    const phase = st?.phase ?? null;
     if (phase === 'completed' || phase === 'failed') {
-      job.endedAt = new Date().toISOString();
+      job.endedAt = st?.finishedAt ?? new Date().toISOString();
       changed = true;
     }
     if (phase !== null) {

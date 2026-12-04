@@ -10,10 +10,11 @@ import { resolveLlmRsiPath } from '../config.ts';
 import { checkOrigin, requireCsrf, issueSessionCookie, verifyBootToken, verifySessionCookie, type BootSecrets } from './auth.ts';
 import { resolveArtifact } from './artifacts.ts';
 import { appendChatEvent, deleteChat, listChats, readChatEvents, renameChat, touchChat } from './history.ts';
-import { liveJobFor, tailJobLog } from './jobs.ts';
+import { liveJobFor, markJobEnded, tailJobLog } from './jobs.ts';
 import { opApprove, opDraft, opGate, opPending, opPlan, opRun, opResume, opStatus, validateRunId, type WebOpsCtx } from './ops.ts';
 import type { PiHub } from './pi-hub.ts';
 import { listRepoFiles } from './fslist.ts';
+import { loadWebIndex } from './webstate.ts';
 
 const repoRoot = resolve(dirname(import.meta.dirname), '..');
 const COOKIE_NAME = 'ersi_session';
@@ -411,7 +412,27 @@ export async function createWebServer(opts: WebServerOpts): Promise<{ server: Re
           // 收流判定：终态即收；paused/持续无快照仅在无存活 job 时收——
           // 新鲜 job 的 state.json 启动期才落盘（running 立即写，见 loop.ts），resume 翻转期亦如此，不能误断
           const alive = await liveJobFor(stateRoot, runId);
-          if (phase === 'completed' || phase === 'failed') break;
+          if (phase === 'completed' || phase === 'failed') {
+            // 终态总计帧：总步骤/轮次/起止时间（前端「共 N 轮 · M 步 · 用时 X」数据源）；
+            // endedAt 以 state.json finishedAt 为准并回写 index job meta
+            const meta = (await loadWebIndex(stateRoot)).jobs.find((j) => j.runId === runId && !j.endedAt);
+            const finishedAt = typeof snapshot?.finishedAt === 'string' ? snapshot.finishedAt : undefined;
+            const endedAt = finishedAt ?? new Date().toISOString();
+            sseWrite(res, 'job', {
+              runId,
+              phase,
+              round: snapshot?.round ?? null,
+              step: snapshot?.step ?? null,
+              logTail: '',
+              size: since,
+              steps: typeof snapshot?.steps === 'number' ? snapshot.steps : null,
+              rounds: Array.isArray(snapshot?.rounds) ? snapshot.rounds.length : null,
+              startedAt: meta?.startedAt ?? null,
+              endedAt,
+            });
+            if (meta) await markJobEnded(stateRoot, runId, endedAt);
+            break;
+          }
           if (phase === 'paused' && !alive) break;
           if (nullStrikes >= 3 && !alive) break;
           await new Promise((r2) => setTimeout(r2, JOB_POLL_MS));

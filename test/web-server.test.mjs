@@ -326,6 +326,33 @@ test('jobs SSE: emits phase frame and closes on terminal', async () => {
   assert.equal(frames[0].payload.phase, 'completed');
 });
 
+test('jobs SSE 终态帧带 steps/rounds/startedAt/endedAt，且 index 回写 endedAt', async () => {
+  const { srv, secrets, llmRoot, root } = await startServer();
+  const runId = '20261202-040600-srv';
+  const runDir = setupRunDir(llmRoot, runId);
+  writeFileSync(join(runDir, 'plan.json'), '{}');
+  writeFileSync(
+    join(runDir, 'state.json'),
+    JSON.stringify({ runId, phase: 'completed', round: 2, step: 'converge', queue: [], winsInARow: {}, pendingConfirm: null, rounds: [{ round: 1, candidateId: 'c1', verdict: 'STRONG_ACCEPT', restored: true }], paused: null, steps: 7, finishedAt: '2026-12-04T05:00:00.000Z' }),
+  );
+  const idx = await loadWebIndex(root);
+  idx.jobs.push({ runId, kind: 'run', pid: 99999, startedAt: '2026-12-04T04:00:00.000Z' });
+  await saveWebIndex(root, idx);
+  const login = await req(`${srv.url}/api/auth/login`, { method: 'POST', body: { token: secrets.token }, csrf: false });
+  const cookie = cookieValue(login.cookies);
+  const res = await fetch(`${srv.url}/api/ops/jobs/${runId}/events`, { headers: { cookie: `ersi_session=${cookie}` } });
+  const text = await res.text();
+  const frames = text.split('\n\n').filter((f) => f.startsWith('data: ')).map((f) => JSON.parse(f.slice(6)));
+  const term = frames.find((f) => f.kind === 'job' && f.payload.phase === 'completed' && f.payload.steps !== undefined);
+  assert.ok(term, 'terminal totals frame present');
+  assert.equal(term.payload.steps, 7, 'steps from state.json');
+  assert.equal(term.payload.rounds, 1, 'rounds = 实际执行轮数（rounds.length）');
+  assert.equal(term.payload.startedAt, '2026-12-04T04:00:00.000Z', 'startedAt from job meta');
+  assert.equal(term.payload.endedAt, '2026-12-04T05:00:00.000Z', 'endedAt 取 state.finishedAt');
+  const idx2 = await loadWebIndex(root);
+  assert.equal(idx2.jobs[0].endedAt, '2026-12-04T05:00:00.000Z', 'index 回写 endedAt');
+});
+
 test('POST /api/chat/pause: busy chat → hub.pauseChat called, 200 {paused:true}', async () => {
   const ctx = await startServer();
   const login = await req(`${ctx.srv.url}/api/auth/login`, { method: 'POST', body: { token: ctx.secrets.token }, csrf: false });
