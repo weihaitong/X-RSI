@@ -56,6 +56,8 @@ test('static routes: index/chat.js/chat.css/vendor served with correct content-t
   for (const [p, type] of [
     ['/chat.js', 'text/javascript'],
     ['/chat.css', 'text/css'],
+    ['/fmt.js', 'text/javascript'],
+    ['/input-menu.js', 'text/javascript'],
     ['/vendor/marked.min.js', 'text/javascript'],
     ['/vendor/dompurify.min.js', 'text/javascript'],
     ['/logo.png', 'image/png'],
