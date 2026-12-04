@@ -122,71 +122,42 @@ body.dragging { user-select: none; cursor: col-resize; }
   margin-right: 4px;
 }
 #history[open] > summary::before { transform: rotate(90deg); }
-/* 侧栏「运行」恢复入口：待批准/待执行/执行中/已暂停 + 徽标计数 */
-#runs { border-bottom: 1px solid var(--border); }
-#runs > summary {
-  padding: 10px 12px;
-  cursor: pointer;
-  font-size: 12px;
-  color: var(--muted);
-  user-select: none;
-  list-style: none;
-}
-#runs > summary::before {
-  content: '>';
-  color: var(--accent);
-  display: inline-block;
-  transition: transform 0.15s ease;
-  font-weight: 600;
-  margin-right: 4px;
-}
-#runs[open] > summary::before { transform: rotate(90deg); }
-.runs-badge {
-  margin-left: 4px;
+/* 会话行「进行中」徽标：accent 底 + 脉冲圆点；⏹ 停止按钮紧随其后 */
+.session-badge {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   background: var(--accent);
   color: #fff;
   border-radius: 8px;
   font-size: 10px;
   padding: 1px 6px;
-  vertical-align: 1px;
 }
-#runs-list { list-style: none; }
-.run-row {
-  padding: 8px 12px;
-  border-top: 1px solid var(--border);
-  font-size: 12px;
-  display: flex;
-  align-items: center;
-  gap: 6px;
+.session-badge::before {
+  content: '';
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: #fff;
+  animation: pulse 1.2s ease-in-out infinite;
 }
-.run-id {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.run-id.clickable { cursor: pointer; }
-.run-id.clickable:hover { text-decoration: underline; }
-.run-badge {
+.session-stop {
   flex-shrink: 0;
-  font-size: 10px;
-  padding: 1px 6px;
-  border-radius: 8px;
-}
-.run-badge.draft { background: var(--accent-soft); color: var(--accent); }
-.run-badge.frozen { background: #fef3c7; color: var(--warn); }
-.run-badge.active { background: #f3f4f6; color: var(--muted); }
-.run-actions { margin-left: auto; flex-shrink: 0; display: flex; gap: 4px; }
-#runs .run-actions button {
-  font-size: 11px;
-  background: none;
+  width: 22px;
+  height: 22px;
+  font-size: 12px;
+  line-height: 1;
   border: 1px solid var(--border);
   border-radius: 6px;
-  padding: 2px 8px;
-  color: var(--accent);
+  background: var(--panel);
+  color: var(--danger);
   cursor: pointer;
+  padding: 0;
 }
-#runs .run-actions button.ok { border-color: var(--ok); color: var(--ok); }
+.session-stop:hover { border-color: var(--danger); background: #fef5f4; }
+/* ops 卡完成态标签（已完成的 run 不再给执行按钮） */
+.ops-done { color: var(--muted); font-size: 12.5px; }
 /* 运行结论：同窗口内联（不弹新标签） */
 .conclusion { margin-top: 8px; border-top: 1px solid var(--border); padding-top: 6px; }
 .conclusion > summary {
@@ -332,7 +303,7 @@ body.dragging { user-select: none; cursor: col-resize; }
   color: var(--muted);
 }
 #timeline { display: flex; flex-direction: column; gap: 12px; }
-/* 新会话空态：大 logo（约 1/5 视口高）+ 愿景 */
+/* 新会话空态：大 logo（约 2/5 视口高，放大一倍）+ 愿景 */
 #empty-state {
   flex: 1;
   display: flex;
@@ -343,13 +314,13 @@ body.dragging { user-select: none; cursor: col-resize; }
   padding: 32px 20px;
 }
 #empty-state .hero-logo {
-  height: 18vh;
-  min-height: 96px;
-  max-height: 180px;
+  height: 36vh;
+  min-height: 192px;
+  max-height: 360px;
   border-radius: 28px;
   box-shadow: var(--shadow);
 }
-#empty-state .hero-vision { color: var(--muted); font-size: 14.5px; text-align: center; }
+#empty-state .hero-vision { color: var(--muted); font-size: 29px; text-align: center; }
 #empty-state .hero-hint { font-size: 12.5px; text-align: center; }
 
 /* 消息气泡 */

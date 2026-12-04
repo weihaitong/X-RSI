@@ -491,17 +491,11 @@ test('sidebar: draggable width (160-480 persisted) + hide/show toggle persisted'
   assert.ok(css.includes('body.dragging'), 'text selection disabled while dragging');
 });
 
-test('static contract: 运行侧栏标记与 pending 引用', () => {
-  const js = readFileSync(join(staticDir, 'chat.js'), 'utf8');
+test('static contract: 侧栏运行菜单移除；pending 只读接口保留给 /status 命令', () => {
   const html = readFileSync(join(staticDir, 'index.html'), 'utf8');
-  assert.ok(html.includes('id="runs"') && html.includes('id="runs-badge"') && html.includes('id="runs-list"'), 'runs block markup in sidebar');
-  assert.ok(js.includes('/api/ops/pending'), 'pending endpoint referenced');
-  assert.ok(js.includes('refreshRuns'), 'refreshRuns defined');
-});
-
-test('static contract: 登录路径同步运行侧栏', () => {
+  assert.ok(!html.includes('id="runs"'), 'runs block removed from sidebar');
   const js = readFileSync(join(staticDir, 'chat.js'), 'utf8');
-  assert.ok(js.includes('登录后同步「运行」侧栏'), 'login success path refreshes runs block');
+  assert.ok(js.includes('/api/ops/pending'), 'pending endpoint still referenced (by /status command)');
 });
 
 test('static contract: 状态查询在原会话弹出执行/批准卡（runId= 输出 + 分流 + 去重）', () => {
@@ -549,4 +543,27 @@ test('docs: usage.md documents @ reference and slash commands', () => {
   const usage = readFileSync(join(repoRoot, 'docs', 'usage.md'), 'utf8');
   assert.ok(usage.includes('@'), '@ reference documented');
   assert.ok(usage.includes('/status') && usage.includes('/resume'), 'slash commands documented');
+});
+
+test('session controls: 侧栏运行菜单移除，空态放大一倍，停止按钮样式就位', () => {
+  const html = readFileSync(join(staticDir, 'index.html'), 'utf8');
+  assert.ok(!html.includes('id="runs"'), 'sidebar runs menu removed');
+  const css = readFileSync(join(staticDir, 'chat.css'), 'utf8');
+  assert.ok(css.includes('36vh'), 'empty-state logo doubled height');
+  assert.ok(css.includes('29px'), 'empty-state vision doubled font-size');
+  assert.ok(css.includes('.session-stop'), 'session stop button styles present');
+  assert.ok(css.includes('.session-badge'), 'busy badge styles present');
+});
+
+test('空态放大只动聊天区: 登录页与侧栏 logo 尺寸不变', () => {
+  const css = readFileSync(join(staticDir, 'chat.css'), 'utf8');
+  assert.ok(/\.login \.logo \{[^}]*width:\s*72px/s.test(css), 'login logo stays 72px');
+  assert.ok(/\.brand-logo \{[^}]*width:\s*22px/s.test(css), 'sidebar brand logo stays 22px');
+});
+
+test('折叠箭头统一: CSS content \'>\' + rotate 90°，无 #runs 残留规则', () => {
+  const css = readFileSync(join(staticDir, 'chat.css'), 'utf8');
+  assert.ok(!css.includes('#runs'), 'no #runs rules left');
+  assert.ok((css.match(/content:\s*'>'/g) ?? []).length >= 3, 'all details arrows share the glyph (history/conclusion/tool group)');
+  assert.ok(css.includes('rotate(90deg)'), 'open state rotates arrow');
 });
