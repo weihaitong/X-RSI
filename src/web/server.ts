@@ -5,15 +5,17 @@
 import { randomUUID } from 'node:crypto';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { createReadStream } from 'node:fs';
-import { dirname, extname, join } from 'node:path';
+import { dirname, extname, join, resolve } from 'node:path';
 import { resolveLlmRsiPath } from '../config.ts';
 import { checkOrigin, requireCsrf, issueSessionCookie, verifyBootToken, verifySessionCookie, type BootSecrets } from './auth.ts';
 import { resolveArtifact } from './artifacts.ts';
 import { appendChatEvent, deleteChat, listChats, readChatEvents, renameChat, touchChat } from './history.ts';
-import { tailJobLog } from './jobs.ts';
-import { opApprove, opDraft, opGate, opPlan, opRun, opResume, opStatus, validateRunId, type WebOpsCtx } from './ops.ts';
+import { liveJobFor, tailJobLog } from './jobs.ts';
+import { opApprove, opDraft, opGate, opPending, opPlan, opRun, opResume, opStatus, validateRunId, type WebOpsCtx } from './ops.ts';
 import type { PiHub } from './pi-hub.ts';
+import { listRepoFiles } from './fslist.ts';
 
+const repoRoot = resolve(dirname(import.meta.dirname), '..');
 const COOKIE_NAME = 'ersi_session';
 const SESSION_TTL_MS = 12 * 60 * 60_000; // 12h
 const MAX_BODY_BYTES = 64 * 1024;
@@ -222,11 +224,13 @@ export async function createWebServer(opts: WebServerOpts): Promise<{ server: Re
         const limit = Number.isFinite(limitRaw) ? Math.min(Math.max(Math.trunc(limitRaw), 1), 200) : 50;
         const beforeIdRaw = url.searchParams.get('beforeId');
         const beforeId = beforeIdRaw === null ? undefined : Number(beforeIdRaw);
+        const minTurnsRaw = Number(url.searchParams.get('minTurns') ?? 0);
+        const minTurns = Number.isFinite(minTurnsRaw) ? Math.min(Math.max(Math.trunc(minTurnsRaw), 0), 50) : 0;
         if (!/^[A-Za-z0-9._-]{1,64}$/.test(chatId)) {
           sendJson(res, 400, { error: 'invalid chat-id' });
           return;
         }
-        const page = await readChatEvents(stateRoot, user, chatId, { limit, beforeId });
+        const page = await readChatEvents(stateRoot, user, chatId, { limit, beforeId, minTurns });
         sendJson(res, 200, { messages: page.events, hasMore: page.hasMore, nextCursor: page.nextCursor });
         return;
       }
@@ -326,6 +330,22 @@ export async function createWebServer(opts: WebServerOpts): Promise<{ server: Re
         sendJson(res, r.status, r.json);
         return;
       }
+      if (req.method === 'GET' && path === '/api/ops/pending') {
+        if (requireAuth() === null) return;
+        const r = await opPending(stateRoot);
+        sendJson(res, r.status, r.json);
+        return;
+      }
+      if (req.method === 'GET' && path === '/api/fs') {
+        if (requireAuth() === null) return;
+        const q = (url.searchParams.get('q') ?? '').slice(0, 200);
+        const files = await listRepoFiles(q, [
+          { repo: 'ersi', root: repoRoot },
+          { repo: 'llm-rsi', root: resolveLlmRsiPath() },
+        ]);
+        sendJson(res, 200, { files });
+        return;
+      }
       if (req.method === 'GET' && segments.length === 5 && segments[0] === 'api' && segments[1] === 'ops' && segments[2] === 'jobs' && segments[4] === 'events') {
         if (requireAuth() === null) return;
         const runId = segments[3];
@@ -353,8 +373,12 @@ export async function createWebServer(opts: WebServerOpts): Promise<{ server: Re
           since = tail.size;
           const phase = snapshot?.phase ?? null;
           sseWrite(res, 'job', { runId, phase, round: snapshot?.round ?? null, step: snapshot?.step ?? null, logTail: tail.delta, size: tail.size });
-          // 终态（含暂停）或持续无快照（spawn 失败等）→ 收流
-          if (phase === 'completed' || phase === 'failed' || phase === 'paused' || nullStrikes >= 3) break;
+          // 收流判定：终态即收；paused/持续无快照仅在无存活 job 时收——
+          // 新鲜 job 的 state.json 启动期才落盘（running 立即写，见 loop.ts），resume 翻转期亦如此，不能误断
+          const alive = await liveJobFor(stateRoot, runId);
+          if (phase === 'completed' || phase === 'failed') break;
+          if (phase === 'paused' && !alive) break;
+          if (nullStrikes >= 3 && !alive) break;
           await new Promise((r2) => setTimeout(r2, JOB_POLL_MS));
         }
         res.end();

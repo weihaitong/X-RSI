@@ -6,8 +6,9 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { newBootSecrets } from '../src/web/auth.ts';
 import { createWebServer } from '../src/web/server.ts';
-import { loadWebIndex } from '../src/web/webstate.ts';
+import { loadWebIndex, saveWebIndex } from '../src/web/webstate.ts';
 import { sha256Text } from '../src/config.ts';
+import { listPendingRuns } from '../src/ops.ts';
 
 const repoRoot = resolve(import.meta.dirname, '..');
 const fixtureLlm = resolve(import.meta.dirname, 'fixtures/fake-llm-rsi');
@@ -91,6 +92,23 @@ function cookieValue(setCookies) {
   const c = (setCookies ?? []).find((s) => s.startsWith('ersi_session='));
   return c ? c.split(';')[0].split('=')[1] : null;
 }
+
+async function loginCookie(srv, secrets) {
+  const r = await req(`${srv.url}/api/auth/login`, { method: 'POST', body: { token: secrets.token }, csrf: false });
+  return cookieValue(r.cookies);
+}
+
+/** 直写会话 JSONL 种子（绕过 LLM；登录 user 恒为 admin）。kind 只取 user/tool/system。 */
+function seedChat(root, chatId, events) {
+  const dir = join(root, 'web', 'chats', 'admin');
+  mkdirSync(dir, { recursive: true });
+  const lines = events.map((e, i) =>
+    JSON.stringify({ seq: i + 1, kind: e.kind, payload: e.payload ?? {}, at: `2026-12-03T00:${String(i).padStart(2, '0')}:00.000Z` }),
+  );
+  writeFileSync(join(dir, `${chatId}.jsonl`), `${lines.join('\n')}\n`);
+}
+const U = (t) => ({ kind: 'user', payload: { text: t } });
+const T = () => ({ kind: 'tool', payload: { name: 'bash', phase: 'result', text: 'ok' } });
 
 test('login flow: 401 before, wrong token 401, correct token issues cookie', async () => {
   const { srv, secrets } = await startServer();
@@ -429,4 +447,355 @@ test('chat sessions list: firstMessage from JSONL first line, truncated to 120, 
   const after = await req(`${srv.url}/api/chat/sessions`, { cookie });
   const c3 = after.json.find((c) => c.chatId === 'c3');
   assert.equal(c3.firstMessage, c3.title, 'missing JSONL falls back to title');
+});
+
+test('chat history: minTurns aligns page head to user events and guarantees N turns', async () => {
+  const { srv, secrets, root } = await startServer();
+  const login = await req(`${srv.url}/api/auth/login`, { method: 'POST', body: { token: secrets.token }, csrf: false });
+  const cookie = cookieValue(login.cookies);
+  // 4 轮 × 4 事件 = 16 条：u1 t t t u2 t t t u3 t t t u4 t t t
+  seedChat(root, 'align1', [
+    U('u1'), T(), T(), T(), U('u2'), T(), T(), T(), U('u3'), T(), T(), T(), U('u4'), T(), T(), T(),
+  ]);
+  // limit=5 的末尾窗口从 seq12(t) 开始（轮次中间）→ 对齐后页首应为 u2(seq5)，页含 3 个 user
+  const p1 = await req(`${srv.url}/api/chat/sessions/align1/messages?limit=5&minTurns=3`, { cookie });
+  assert.equal(p1.status, 200);
+  assert.equal(p1.json.messages.length, 12, 'aligned page spans 3 full turns');
+  assert.equal(p1.json.messages[0].kind, 'user', 'page head is a user event');
+  assert.equal(p1.json.messages[0].payload.text, 'u2');
+  assert.deepEqual(p1.json.messages.filter((m) => m.kind === 'user').map((m) => m.payload.text), ['u2', 'u3', 'u4']);
+  assert.equal(p1.json.hasMore, true);
+  assert.equal(p1.json.nextCursor, 5, 'cursor at aligned page head (user event)');
+  // 加载更早：minTurns=2，beforeId=5 → 上一完整轮 u1，无更早
+  const p2 = await req(`${srv.url}/api/chat/sessions/align1/messages?limit=5&minTurns=2&beforeId=5`, { cookie });
+  assert.equal(p2.json.messages.length, 4);
+  assert.equal(p2.json.messages[0].payload.text, 'u1');
+  assert.equal(p2.json.hasMore, false);
+  assert.equal(p2.json.nextCursor, null);
+  // 向后兼容：不传 minTurns → 原样末尾 5 条（页首为 tool，不对齐）
+  const p3 = await req(`${srv.url}/api/chat/sessions/align1/messages?limit=5`, { cookie });
+  assert.equal(p3.json.messages.length, 5);
+  assert.equal(p3.json.messages[0].kind, 'tool');
+  assert.equal(p3.json.hasMore, true);
+  assert.equal(p3.json.nextCursor, 12);
+  // 非法 minTurns → 与不传一致
+  const p4 = await req(`${srv.url}/api/chat/sessions/align1/messages?limit=5&minTurns=abc`, { cookie });
+  assert.equal(p4.json.messages.length, 5);
+  assert.equal(p4.json.messages[0].kind, 'tool');
+  assert.equal(p4.json.nextCursor, 12);
+});
+
+test('chat history: short chats return all; system-only file tolerated; 500-event hard cap', async () => {
+  const { srv, secrets, root } = await startServer();
+  const login = await req(`${srv.url}/api/auth/login`, { method: 'POST', body: { token: secrets.token }, csrf: false });
+  const cookie = cookieValue(login.cookies);
+  // 轮次少于 minTurns → 返回全部
+  seedChat(root, 'short1', [U('a'), T(), U('b')]);
+  const p1 = await req(`${srv.url}/api/chat/sessions/short1/messages?limit=2&minTurns=3`, { cookie });
+  assert.equal(p1.json.messages.length, 3);
+  assert.equal(p1.json.messages[0].kind, 'user');
+  assert.equal(p1.json.hasMore, false);
+  assert.equal(p1.json.nextCursor, null);
+  // 全 system 文件：不抛错，按 limit 窗口返回
+  seedChat(root, 'sysonly', [{ kind: 'system', payload: { note: 'x' } }, { kind: 'system', payload: { note: 'x' } }, { kind: 'system', payload: { note: 'x' } }]);
+  const p2 = await req(`${srv.url}/api/chat/sessions/sysonly/messages?limit=2&minTurns=3`, { cookie });
+  assert.equal(p2.status, 200);
+  assert.equal(p2.json.messages.length, 2);
+  assert.ok(p2.json.messages.every((m) => m.kind === 'system'));
+  assert.equal(p2.json.hasMore, true);
+  assert.equal(p2.json.nextCursor, 2);
+  // 硬上限：1 个 user + 550 条 tool，minTurns=3 无法满足 → 页钳制为 500 条
+  seedChat(root, 'huge1', [U('h'), ...Array.from({ length: 550 }, T)]);
+  const p3 = await req(`${srv.url}/api/chat/sessions/huge1/messages?limit=10&minTurns=3`, { cookie });
+  assert.equal(p3.json.messages.length, 500, 'capped at 500 events');
+  assert.equal(p3.json.hasMore, true);
+});
+
+test('chat history: empty/missing JSONL with minTurns returns empty page, not 500', async () => {
+  const { srv, secrets, root } = await startServer();
+  const login = await req(`${srv.url}/api/auth/login`, { method: 'POST', body: { token: secrets.token }, csrf: false });
+  const cookie = cookieValue(login.cookies);
+  // 空白行文件（空会话形状）→ 200 空页
+  seedChat(root, 'empty1', []);
+  const p1 = await req(`${srv.url}/api/chat/sessions/empty1/messages?limit=50&minTurns=3`, { cookie });
+  assert.equal(p1.status, 200);
+  assert.deepEqual(p1.json.messages, []);
+  assert.equal(p1.json.hasMore, false);
+  assert.equal(p1.json.nextCursor, null);
+  // 文件缺失（会话 meta 在而 JSONL 无）→ 同样 200 空页
+  const p2 = await req(`${srv.url}/api/chat/sessions/ghost1/messages?limit=50&minTurns=3`, { cookie });
+  assert.equal(p2.status, 200);
+  assert.deepEqual(p2.json.messages, []);
+  assert.equal(p2.json.hasMore, false);
+  assert.equal(p2.json.nextCursor, null);
+  // beforeId 非法（NaN 过滤空数组）→ 200 空页
+  seedChat(root, 'nan1', [U('x')]);
+  const p3 = await req(`${srv.url}/api/chat/sessions/nan1/messages?limit=50&minTurns=3&beforeId=abc`, { cookie });
+  assert.equal(p3.status, 200);
+  assert.deepEqual(p3.json.messages, []);
+  assert.equal(p3.json.hasMore, false);
+  assert.equal(p3.json.nextCursor, null);
+});
+
+test('chat history: consecutive assistant deltas coalesce into one event per segment', async () => {
+  const { srv, secrets, root } = await startServer();
+  const login = await req(`${srv.url}/api/auth/login`, { method: 'POST', body: { token: secrets.token }, csrf: false });
+  const cookie = cookieValue(login.cookies);
+  const D = (t) => ({ kind: 'assistant', payload: { delta: t } });
+  const Done = () => ({ kind: 'assistant', payload: { delta: '', done: true, tokens: 10 } });
+  // 一轮：u → 3 连续 delta（工具前思考段）→ tool → 2 delta（最终答复段）→ done
+  seedChat(root, 'coal1', [U('u1'), D('## 一'), D('段'), D('**文字**'), T(), D('答'), D('复'), Done()]);
+  const p1 = await req(`${srv.url}/api/chat/sessions/coal1/messages?limit=3&minTurns=1`, { cookie });
+  assert.equal(p1.status, 200);
+  assert.equal(p1.json.messages.length, 5, '8 raw events → 5 (two delta runs merged)');
+  assert.deepEqual(p1.json.messages.map((m) => m.kind), ['user', 'assistant', 'tool', 'assistant', 'assistant']);
+  assert.equal(p1.json.messages[1].payload.delta, '## 一段**文字**', 'pre-tool deltas accumulated in order');
+  assert.equal(p1.json.messages[1].seq, 2, 'coalesced event keeps first delta seq');
+  assert.equal(p1.json.messages[1].at, '2026-12-03T00:01:00.000Z', 'coalesced event keeps first delta at');
+  assert.equal(p1.json.messages[3].payload.delta, '答复', 'tool breaks the run: post-tool segment separate');
+  assert.equal(p1.json.messages[3].seq, 6);
+  assert.equal(p1.json.messages[4].payload.done, true, 'done event stays its own event');
+  assert.equal(p1.json.messages[4].payload.tokens, 10, 'done payload untouched');
+  assert.equal(p1.json.hasMore, false);
+});
+
+test('chat history: giant turn (hundreds of deltas) loads as one complete exchange', async () => {
+  const { srv, secrets, root } = await startServer();
+  const login = await req(`${srv.url}/api/auth/login`, { method: 'POST', body: { token: secrets.token }, csrf: false });
+  const cookie = cookieValue(login.cookies);
+  const D = (t) => ({ kind: 'assistant', payload: { delta: t } });
+  const Done = () => ({ kind: 'assistant', payload: { delta: '', done: true, tokens: 10 } });
+  // 首轮 600 delta（真实形态：平均 2 字符一片）→ 合并后整轮 3 个事件
+  const giant = Array.from({ length: 600 }, (_, i) => D(i === 0 ? '# 头' : String(i % 10)));
+  seedChat(root, 'giant1', [U('g1'), ...giant, Done(), U('g2'), D('尾'), Done()]);
+  const p1 = await req(`${srv.url}/api/chat/sessions/giant1/messages?limit=50&minTurns=2`, { cookie });
+  assert.equal(p1.status, 200);
+  assert.equal(p1.json.messages.length, 6, '604 raw events → 6 after coalescing');
+  assert.equal(p1.json.messages[0].kind, 'user', 'page head is the user event — exchange complete');
+  assert.equal(p1.json.messages[0].payload.text, 'g1');
+  assert.equal(p1.json.messages[1].payload.delta.length, 602, 'all 600 deltas accumulated into one segment');
+  assert.equal(p1.json.messages[1].payload.delta.startsWith('# 头'), true);
+  assert.equal(p1.json.messages[2].payload.done, true);
+  assert.equal(p1.json.hasMore, false, 'whole chat fits once deltas are coalesced');
+  assert.equal(p1.json.nextCursor, null);
+});
+
+test('chat history: cursor pagination stays consistent across coalesced runs', async () => {
+  const { srv, secrets, root } = await startServer();
+  const login = await req(`${srv.url}/api/auth/login`, { method: 'POST', body: { token: secrets.token }, csrf: false });
+  const cookie = cookieValue(login.cookies);
+  const D = (t) => ({ kind: 'assistant', payload: { delta: t } });
+  const Done = () => ({ kind: 'assistant', payload: { delta: '', done: true } });
+  // 3 轮，中轮 delta 段较长：加载更早页时游标落在合并段边界外，不重不漏
+  seedChat(root, 'cursor1', [
+    U('a'), D('1a'), D('1b'), Done(),
+    U('b'), ...Array.from({ length: 40 }, (_, i) => D(`d${i}`)), T(), D('尾b'), Done(),
+    U('c'), D('2'), Done(),
+  ]);
+  const p1 = await req(`${srv.url}/api/chat/sessions/cursor1/messages?limit=6&minTurns=2`, { cookie });
+  assert.equal(p1.status, 200);
+  assert.equal(p1.json.messages[0].kind, 'user');
+  assert.equal(p1.json.messages[0].payload.text, 'b', 'first page aligned to second turn');
+  assert.equal(p1.json.messages[1].payload.delta.length, 110, '40 deltas (d0–d9 两字符、d10–d39 三字符) coalesced');
+  assert.equal(p1.json.hasMore, true);
+  assert.equal(p1.json.nextCursor, p1.json.messages[0].seq);
+  const p2 = await req(`${srv.url}/api/chat/sessions/cursor1/messages?limit=6&minTurns=2&beforeId=${p1.json.nextCursor}`, { cookie });
+  assert.equal(p2.status, 200);
+  assert.deepEqual(p2.json.messages.map((m) => m.kind), ['user', 'assistant', 'assistant']);
+  assert.equal(p2.json.messages[0].payload.text, 'a', 'earlier page is the complete previous exchange');
+  assert.equal(p2.json.messages[1].payload.delta, '1a1b');
+  assert.equal(p2.json.hasMore, false);
+  assert.equal(p2.json.nextCursor, null);
+});
+
+test('listPendingRuns: 分类 draft/frozen/active，排除终态', async () => {
+  const llmRoot = fakeLlmRoot();
+  setupRunDir(llmRoot, 'r-draft');
+  const planDir = setupRunDir(llmRoot, 'r-frozen'); // helper 会写草稿，需补 plan.json
+  writeFileSync(join(planDir, 'plan.json'), JSON.stringify({ runId: 'r-frozen', target: 'dsv41flash', mode: 'auto' }));
+  const act = setupRunDir(llmRoot, 'r-active');
+  writeFileSync(join(act, 'plan.json'), JSON.stringify({ runId: 'r-active', target: 'dsv41flash', mode: 'auto' }));
+  writeFileSync(join(act, 'state.json'), JSON.stringify({ phase: 'running', round: 1, step: 'baseline', queue: [], rounds: [], paused: null }));
+  const done = setupRunDir(llmRoot, 'r-done');
+  writeFileSync(join(done, 'plan.json'), JSON.stringify({ runId: 'r-done', target: 'dsv41flash', mode: 'auto' }));
+  writeFileSync(join(done, 'state.json'), JSON.stringify({ phase: 'completed', round: 2, step: 'judge', queue: [], rounds: [], paused: null }));
+  const failed = setupRunDir(llmRoot, 'r-failed');
+  writeFileSync(join(failed, 'plan.json'), JSON.stringify({ runId: 'r-failed', target: 'dsv41flash', mode: 'auto' }));
+  writeFileSync(join(failed, 'state.json'), JSON.stringify({ phase: 'failed', round: 1, step: 'baseline', queue: [], rounds: [], paused: null }));
+  const runs = await listPendingRuns(llmRoot);
+  const byId = Object.fromEntries(runs.map((r) => [r.runId, r]));
+  assert.equal(runs.length, 4);
+  assert.equal(byId['r-draft'].kind, 'draft');
+  assert.deepEqual(byId['r-draft'].candidateIds, ['c1']);
+  assert.equal(byId['r-frozen'].kind, 'frozen');
+  assert.equal(byId['r-frozen'].mode, 'auto');
+  assert.equal(byId['r-active'].kind, 'active');
+  assert.equal(byId['r-active'].phase, 'running');
+  assert.equal(byId['r-failed'].kind, 'active', 'failed 也列入侧栏（恢复入口）');
+  assert.equal(byId['r-failed'].phase, 'failed');
+});
+
+test('listPendingRuns: 非 run 条目与损坏 JSON 跳过不抛错', async () => {
+  const llmRoot = fakeLlmRoot();
+  setupRunDir(llmRoot, 'r-ok');
+  const exp = join(llmRoot, 'experiments');
+  writeFileSync(join(exp, 'notes.txt'), 'not a run');
+  mkdirSync(join(exp, 'empty'));
+  const broken = join(exp, 'r-broken');
+  mkdirSync(broken);
+  writeFileSync(join(broken, 'candidates.draft.json'), '{ not json');
+  const runs = await listPendingRuns(llmRoot);
+  assert.equal(runs.length, 1);
+  assert.equal(runs[0].runId, 'r-ok');
+  assert.equal(runs[0].kind, 'draft');
+});
+
+test('GET /api/ops/pending: 401 无 cookie；200 返回分类列表且排除终态', async () => {
+  const { srv, url, llmRoot, secrets } = await startServer();
+  const unauth = await fetch(`${url}/api/ops/pending`);
+  assert.equal(unauth.status, 401);
+  const login = await req(`${url}/api/auth/login`, { method: 'POST', body: { token: secrets.token }, csrf: false });
+  const cookie = cookieValue(login.cookies);
+  // 种子：draft + frozen（frozen 需 plan.json）+ completed（排除）
+  setupRunDir(llmRoot, 'p-draft');
+  const f = setupRunDir(llmRoot, 'p-frozen');
+  writeFileSync(join(f, 'plan.json'), JSON.stringify({ runId: 'p-frozen', target: 'dsv41flash', mode: 'auto' }));
+  const d = setupRunDir(llmRoot, 'p-done');
+  writeFileSync(join(d, 'plan.json'), JSON.stringify({ runId: 'p-done', target: 'dsv41flash', mode: 'auto' }));
+  writeFileSync(join(d, 'state.json'), JSON.stringify({ phase: 'completed', round: 2, step: 'judge', queue: [], rounds: [], paused: null }));
+  const res = await req(`${url}/api/ops/pending`, { cookie });
+  assert.equal(res.status, 200);
+  const { runs } = res.json;
+  assert.deepEqual(new Set(runs.map((r) => r.kind)), new Set(['draft', 'frozen']));
+  assert.ok(!runs.some((r) => r.runId === 'p-done'));
+});
+
+test('job events SSE: survives null snapshots while job live, emits running then terminal', async () => {
+  const { srv, url, root, llmRoot, secrets } = await startServer();
+  const runId = 'sse-live';
+  const dir = setupRunDir(llmRoot, runId);
+  writeFileSync(join(dir, 'plan.json'), JSON.stringify({ runId, target: 'dsv41flash', mode: 'auto' }));
+  const index = await loadWebIndex(root);
+  index.jobs.push({ runId, kind: 'run', pid: process.pid, startedAt: '2026-12-03T00:00:00Z' });
+  await saveWebIndex(root, index);
+  const login = await req(`${url}/api/auth/login`, { method: 'POST', body: { token: secrets.token }, csrf: false });
+  const cookie = cookieValue(login.cookies);
+  const res = await fetch(`${url}/api/ops/jobs/${runId}/events`, { headers: { cookie: `ersi_session=${cookie}` } });
+  assert.equal(res.status, 200);
+  const reader = res.body.getReader();
+  const dec = new TextDecoder();
+  let buf = '';
+  const frames = [];
+  const readFrames = async (count) => {
+    while (frames.length < count) {
+      const { done, value } = await reader.read();
+      if (done) return false; // 流提前关闭
+      buf += dec.decode(value, { stream: true });
+      let idx;
+      while ((idx = buf.indexOf('\n\n')) >= 0) {
+        const frame = buf.slice(0, idx);
+        buf = buf.slice(idx + 2);
+        if (!frame.startsWith('data: ')) continue;
+        frames.push(JSON.parse(frame.slice(6)).payload);
+      }
+    }
+    return true;
+  };
+  // 无 state.json 但 job 存活 → 3 连 null 后流不得关闭
+  assert.ok(await readFrames(4), 'stream survives 3 null strikes while job live');
+  assert.ok(frames.slice(0, 4).every((f) => f.phase === null), 'early frames are null snapshots');
+  // 写入 running → 流上出现 running 快照
+  writeFileSync(join(dir, 'state.json'), JSON.stringify({ phase: 'running', round: 1, step: 'baseline', queue: [], rounds: [], paused: null }));
+  const n0 = frames.length;
+  assert.ok(await readFrames(n0 + 2), 'stream alive to observe running');
+  assert.ok(frames.slice(n0).some((f) => f.phase === 'running'), 'running snapshot emitted');
+  // 写入 completed → 终态帧到达后流正常关闭（不再要求更多帧）
+  writeFileSync(join(dir, 'state.json'), JSON.stringify({ phase: 'completed', round: 1, step: 'judge', queue: [], rounds: [], paused: null }));
+  const n1 = frames.length;
+  let sawCompleted = false;
+  for (;;) {
+    const alive = await readFrames(frames.length + 1);
+    if (frames.slice(n1).some((f) => f.phase === 'completed')) {
+      sawCompleted = true;
+      break;
+    }
+    if (!alive) break;
+  }
+  assert.ok(sawCompleted, 'terminal snapshot emitted before stream close');
+});
+
+test('GET /api/ops/pending: live job (pid alive) run classified active without state.json', async () => {
+  const { srv, url, root, llmRoot, secrets } = await startServer();
+  const live = setupRunDir(llmRoot, 'ov-live');
+  writeFileSync(join(live, 'plan.json'), JSON.stringify({ runId: 'ov-live', target: 'dsv41flash', mode: 'auto' }));
+  const index = await loadWebIndex(root);
+  index.jobs.push({ runId: 'ov-live', kind: 'run', pid: process.pid, startedAt: '2026-12-03T00:00:00Z' });
+  await saveWebIndex(root, index);
+  const frozen = setupRunDir(llmRoot, 'ov-frozen');
+  writeFileSync(join(frozen, 'plan.json'), JSON.stringify({ runId: 'ov-frozen', target: 'dsv41flash', mode: 'auto' }));
+  const login = await req(`${url}/api/auth/login`, { method: 'POST', body: { token: secrets.token }, csrf: false });
+  const cookie = cookieValue(login.cookies);
+  const res = await req(`${url}/api/ops/pending`, { cookie });
+  assert.equal(res.status, 200);
+  const byId = Object.fromEntries(res.json.runs.map((r) => [r.runId, r]));
+  assert.equal(byId['ov-live'].kind, 'active');
+  assert.equal(byId['ov-live'].phase, 'running');
+  assert.equal(byId['ov-frozen'].kind, 'frozen');
+});
+
+test('fs list: 401 without cookie', async () => {
+  const { srv } = await startServer();
+  const r = await req(`${srv.url}/api/fs?q=package.json`);
+  assert.equal(r.status, 401);
+});
+
+test('fs list: matches both repos with repo labels, only files', async () => {
+  const { srv, secrets, llmRoot } = await startServer();
+  mkdirSync(join(llmRoot, 'scripts', 'pd', 'current'), { recursive: true });
+  writeFileSync(join(llmRoot, 'scripts', 'pd', 'current', 'p_dep8_v0.33.0.sh'), 'x');
+  const cookie = await loginCookie(srv, secrets);
+  const r = await req(`${srv.url}/api/fs?q=p_dep8`, { cookie });
+  assert.equal(r.status, 200);
+  assert.ok(r.json.files.some((f) => f.repo === 'llm-rsi' && f.path === 'scripts/pd/current/p_dep8_v0.33.0.sh'));
+  const r2 = await req(`${srv.url}/api/fs?q=package.json`, { cookie });
+  assert.ok(r2.json.files.some((f) => f.repo === 'ersi' && f.path === 'package.json'));
+  assert.ok(r2.json.files.every((f) => !f.path.includes('node_modules') && !f.path.endsWith('/')));
+});
+
+test('fs list: skips node_modules/.git/dotfiles and does not follow symlinked dirs', async () => {
+  const { srv, secrets, llmRoot } = await startServer();
+  mkdirSync(join(llmRoot, 'node_modules', 'pkg'), { recursive: true });
+  writeFileSync(join(llmRoot, 'node_modules', 'pkg', 'x.js'), 'x');
+  mkdirSync(join(llmRoot, '.git'), { recursive: true });
+  writeFileSync(join(llmRoot, '.git', 'config'), 'x');
+  writeFileSync(join(llmRoot, '.hidden.md'), 'x');
+  symlinkSync(repoRoot, join(llmRoot, 'link-out'), 'dir');
+  const cookie = await loginCookie(srv, secrets);
+  const r = await req(`${srv.url}/api/fs?q=x.js`, { cookie });
+  assert.equal(r.json.files.length, 0);
+  const r2 = await req(`${srv.url}/api/fs?q=config`, { cookie });
+  assert.ok(r2.json.files.every((f) => f.path !== '.git/config'));
+  const r3 = await req(`${srv.url}/api/fs?q=hidden`, { cookie });
+  assert.equal(r3.json.files.length, 0);
+  const r4 = await req(`${srv.url}/api/fs?q=package.json`, { cookie });
+  assert.ok(r4.json.files.every((f) => f.repo !== 'llm-rsi')); // symlink 指向的 E-RSI 文件不出现在 llm-rsi 结果
+});
+
+test('fs list: prefix before substring, cap 50, empty q returns candidates, long q truncated', async () => {
+  const { srv, secrets, llmRoot } = await startServer();
+  writeFileSync(join(llmRoot, 'bench.md'), 'x');
+  mkdirSync(join(llmRoot, 'docs'), { recursive: true });
+  writeFileSync(join(llmRoot, 'docs', 'bench.md'), 'x');
+  mkdirSync(join(llmRoot, 'scripts'), { recursive: true });
+  writeFileSync(join(llmRoot, 'scripts', 'bench-helper.md'), 'x');
+  mkdirSync(join(llmRoot, 'many'), { recursive: true });
+  for (let i = 0; i < 60; i++) writeFileSync(join(llmRoot, 'many', `f${String(i).padStart(2, '0')}.txt`), 'x');
+  const cookie = await loginCookie(srv, secrets);
+  const r = await req(`${srv.url}/api/fs?q=bench`, { cookie });
+  assert.deepEqual(r.json.files.filter((f) => f.repo === 'llm-rsi').map((f) => f.path), ['bench.md', 'docs/bench.md', 'scripts/bench-helper.md']);
+  const r2 = await req(`${srv.url}/api/fs?q=`, { cookie });
+  assert.equal(r2.json.files.length, 50); // 硬上限 50
+  const r3 = await req(`${srv.url}/api/fs?q=${'a'.repeat(300)}`, { cookie });
+  assert.equal(r3.status, 200);
+  assert.equal(r3.json.files.length, 0);
 });
