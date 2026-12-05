@@ -45,14 +45,41 @@ export type ChatPage = {
   nextCursor: number | null;
 };
 
-/** 分页读：返回 seq < beforeId 的最新 limit 条（事件按 seq 升序），nextCursor 指向更早页。 */
+/** 合并相邻的 assistant 非 done 事件（delta 累积），保留首事件的 seq/at 与末事件外的全部字段。
+ *  工具/system/done/user 事件天然断段；合并后一轮的事件数 ≈ 段数 + 工具数，分页按完整轮次对齐才可行。 */
+function coalesceDeltas(events: WebChatEvent[]): WebChatEvent[] {
+  const out: WebChatEvent[] = [];
+  for (const e of events) {
+    const prev = out[out.length - 1];
+    if (
+      prev &&
+      prev.kind === 'assistant' &&
+      e.kind === 'assistant' &&
+      (prev.payload as { done?: boolean }).done !== true &&
+      (e.payload as { done?: boolean }).done !== true
+    ) {
+      (prev.payload as { delta?: string }).delta =
+        ((prev.payload as { delta?: string }).delta ?? '') + ((e.payload as { delta?: string }).delta ?? '');
+      continue;
+    }
+    out.push(e);
+  }
+  return out;
+}
+
+/** 分页读：返回 seq < beforeId 的最新 limit 条（事件按 seq 升序），nextCursor 指向更早页。
+ *  minTurns > 0 时按完整轮次对齐：页首回退到最近的 user 事件（被截断轮次的开头补进来），
+ *  页内 user 事件数不足 minTurns 则继续回退到更早 user 事件，直到满足或到文件头；
+ *  回退最多到末 MAX_PAGE 条事件处（上限优先于 minTurns 保证）。 */
 export async function readChatEvents(
   stateRoot: string,
   user: string,
   chatId: string,
-  opts: { limit?: number; beforeId?: number },
+  opts: { limit?: number; beforeId?: number; minTurns?: number },
 ): Promise<ChatPage> {
   const limit = opts.limit ?? 50;
+  const minTurns = opts.minTurns ?? 0;
+  const MAX_PAGE = 500;
   const file = chatFile(stateRoot, user, chatId);
   let events: WebChatEvent[] = [];
   if (existsSync(file)) {
@@ -63,8 +90,30 @@ export async function readChatEvents(
   }
   const beforeId = opts.beforeId;
   if (beforeId !== undefined) events = events.filter((e) => e.seq < beforeId);
-  const hasMore = events.length > limit;
-  const page = hasMore ? events.slice(events.length - limit) : events;
+  // 合并连续 assistant delta：模型按 text_delta 逐片落盘（真实平均 ~2 字符/片），一轮可达数千事件；
+  // 不合并则分页必切碎对话（页首无 user 输入、markdown 从半截围栏累积导致渲染错乱）。
+  // 合并段与前端实时渲染一致：流式端按「连续 delta 段」累积后整段 md() 渲染，工具事件天然切段。
+  events = coalesceDeltas(events);
+  let head = Math.max(0, events.length - limit);
+  // 空文件/缺失文件/非法 beforeId（过滤后空数组）时 events[0] 不存在，对齐逻辑须跳过
+  if (minTurns > 0 && events.length > 0) {
+    const userIdx = (from: number): number => {
+      for (let i = from; i >= 0; i--) if (events[i].kind === 'user') return i;
+      return -1;
+    };
+    const anchor = userIdx(head);
+    if (anchor >= 0) head = anchor;
+    let turns = events.slice(head).filter((e) => e.kind === 'user').length;
+    while (turns < minTurns) {
+      const prev = userIdx(head - 1);
+      if (prev < 0) break;
+      head = prev;
+      turns += 1;
+    }
+    head = Math.max(head, events.length - MAX_PAGE);
+  }
+  const hasMore = head > 0;
+  const page = events.slice(head);
   const nextCursor = hasMore ? page[0].seq : null;
   return { events: page, hasMore, nextCursor };
 }

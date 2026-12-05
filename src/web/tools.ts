@@ -196,7 +196,8 @@ export function ersiToolRegistry(opts: { stateRoot?: string; deps?: ToolDeps } =
       execute: async (_id, params) => {
         try {
           const s = await opsStatus(params.runId);
-          return okResult(s === null ? 'no run found' : JSON.stringify(s, null, 2));
+          // 首行 runId= 供前端意图卡定位操作对象（原会话内即可弹出执行/批准卡）
+          return okResult(s === null ? 'no run found' : `runId=${s.runId}\n${JSON.stringify(s, null, 2)}`);
         } catch (e) {
           return errResult('ersi_status failed', e);
         }

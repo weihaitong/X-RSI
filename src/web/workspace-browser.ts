@@ -36,9 +36,11 @@ export function readWbtermState(stateFile: string = DEFAULT_WBTERM_STATE_FILE): 
   }
 }
 
-/** wbterm 子进程 env：注入 CDP 端点使其自动发现工作区浏览器（auth sync/login 用）。 */
+/** wbterm 子进程 env：注入 CDP 端点使其自动发现工作区浏览器（auth sync/login 用）；
+ *  E-RSI 是自动化调用方，一律禁掉 bringToFront——每次 exec（hostname 核对 + 真实命令）
+ *  不再把工作区浏览器窗口拉到前台。 */
 export function wbtermEnvFor(stateFile: string = DEFAULT_WBTERM_STATE_FILE): Record<string, string> {
-  const env: Record<string, string> = { LLM_RSI: resolveLlmRsiPath() };
+  const env: Record<string, string> = { LLM_RSI: resolveLlmRsiPath(), WBTERM_NO_BRING_TO_FRONT: '1' };
   const st = readWbtermState(stateFile);
   const cdpUrl = st.cdpUrl ?? (st.port ? `http://127.0.0.1:${st.port}` : undefined);
   if (cdpUrl) env.LOOP_BROWSER_CDP_ENDPOINT = cdpUrl;

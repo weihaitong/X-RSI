@@ -7,10 +7,11 @@ import type { spawn } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { resolveLlmRsiPath, sha256Text } from '../config.ts';
-import { OpsError, experimentsDir, opsApprove, opsStatus, readDraft, readPlan } from '../ops.ts';
+import { OpsError, experimentsDir, listPendingRuns, opsApprove, opsStatus, readDraft, readPlan } from '../ops.ts';
 import type { BootSecrets } from './auth.ts';
 import { issueGate, verifyGate, type GateOp } from './gate.ts';
-import { startJob } from './jobs.ts';
+import { pidAlive, startJob } from './jobs.ts';
+import { loadWebIndex } from './webstate.ts';
 
 export const GATE_TTL_MS = 10 * 60_000;
 
@@ -152,6 +153,24 @@ export async function opStatus(runId: string | undefined): Promise<OpResult> {
     const s = await opsStatus(runId);
     if (s === null) return { status: 404, json: { error: 'no run with state.json found' } };
     return { status: 200, json: s };
+  } catch (e) {
+    return mapOpsError(e);
+  }
+}
+
+export async function opPending(stateRoot: string): Promise<OpResult> {
+  try {
+    const runs = await listPendingRuns(resolveLlmRsiPath());
+    // 存活 job 覆盖：fresh run 的 state.json 在子进程启动后才落盘，此窗口内按 job 存活判定为 active
+    const index = await loadWebIndex(stateRoot);
+    const live = new Set(index.jobs.filter((j) => !j.endedAt && pidAlive(j.pid)).map((j) => j.runId));
+    for (const r of runs) {
+      if (r.kind === 'frozen' && live.has(r.runId)) {
+        r.kind = 'active';
+        r.phase = 'running';
+      }
+    }
+    return { status: 200, json: { runs } };
   } catch (e) {
     return mapOpsError(e);
   }

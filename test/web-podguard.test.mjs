@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { chmodSync, mkdirSync, mkdtempSync, writeFileSync, readFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { runCli } from '../src/shell.ts';
+import { runCli, podIdentityMatches } from '../src/shell.ts';
 import { guardEnvFor } from '../src/web/podguard.ts';
 
 const fakeWbterm = `#!/usr/bin/env node
@@ -103,4 +103,37 @@ test('guardEnvFor: registered pods → expected by plan role; unregistered → e
   const profileWithout = { name: 't', llmRsiYaml: 'x', isolated: true };
   const e2 = guardEnvFor(profileWithout, plan);
   assert.deepEqual(e2, {});
+});
+
+test('podIdentityMatches: EAS service name matches rebuilt k8s pod name', () => {
+  // 服务名（下划线）↔ 重建后 k8s pod 名（连字符 + hash 后缀）
+  assert.equal(podIdentityMatches('test_dsv41flash_prefill_99', 'test-dsv41flash-prefill-99-579cf9885d-prgjk'), true);
+  assert.equal(podIdentityMatches('test_dsv41flash_decode_99', 'test-dsv41flash-decode-99-84d484bf45-lr8th'), true);
+  // 精确匹配 / 下划线连字符等价 仍通过
+  assert.equal(podIdentityMatches('pod-x', 'pod-x'), true);
+  assert.equal(podIdentityMatches('test_pod', 'test-pod'), true);
+  assert.equal(podIdentityMatches('test_pod', 'test-pod-abc123de'), true);
+  // 错 pod 一律阻断
+  assert.equal(podIdentityMatches('test_pod', 'prod-pod-abc123de'), false);
+  assert.equal(podIdentityMatches('test-pod-99', 'test-pod'), false);
+  assert.equal(podIdentityMatches('test_pod', ''), false);
+  assert.equal(podIdentityMatches('test_pod', 'test-pod-'), false);
+});
+
+test('runCli with EAS service-name guard matches rebuilt k8s pod hostname', async () => {
+  const { fake, runDir, logFile } = setupFake();
+  const r = await runCli({
+    bin: 'wbterm',
+    args: ['exec', 'echo hi'],
+    runDir,
+    env: {
+      ...envFor(fake, logFile, 'test-dsv41flash-prefill-99-579cf9885d-prgjk'),
+      ERSI_POD_GUARD: JSON.stringify({ expected: 'test_dsv41flash_prefill_99' }),
+    },
+  });
+  assert.equal(r.exitCode, 0);
+  const calls = readFileSync(logFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  assert.equal(calls.length, 2, 'hostname precheck + real command');
+  assert.deepEqual(calls[0], ['exec', 'hostname']);
+  assert.deepEqual(calls[1], ['exec', 'echo hi']);
 });

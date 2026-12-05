@@ -15,6 +15,24 @@ export type CliResult = {
   receiptPath: string;
 };
 
+/**
+ * pod 身份归一化匹配（铁律）：允许 EAS 服务名（profile.pods，如 test_dsv41flash_prefill_99）
+ * 与重建后的 k8s pod 名（如 test-dsv41flash-prefill-99-579cf9885d-prgjk）视为同一 pod。
+ * 归一化：大小写不敏感 + 下划线/连字符等价；实际 hostname 须等于预期，
+ * 或以「预期-」开头且后缀为合法 pod 名字段（[a-z0-9]+ 段，k8s hash/replica 后缀）。
+ * 前缀约束保证命令只会打到同一服务的 pod，服务名不同一律阻断。
+ */
+export function podIdentityMatches(expected: string, got: string): boolean {
+  const norm = (s: string) => s.trim().toLowerCase().replace(/_/g, '-');
+  const e = norm(expected);
+  const g = norm(got);
+  if (!e || !g) return false;
+  if (g === e) return true;
+  if (!g.startsWith(`${e}-`)) return false;
+  const suffix = g.slice(e.length + 1);
+  return /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(suffix);
+}
+
 export async function runCli(opts: {
   bin: 'llmrsi' | 'wbterm';
   args: string[];
@@ -43,7 +61,7 @@ export async function runCli(opts: {
       timeoutMs: 60_000,
     });
     const got = check.stdout.trim().split('\n')[0].trim();
-    if (got !== expected) {
+    if (!podIdentityMatches(expected, got)) {
       throw new Error(`pod identity mismatch: expected ${expected}, got ${got} — aborted`);
     }
   }

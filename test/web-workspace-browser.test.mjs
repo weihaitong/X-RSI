@@ -145,6 +145,13 @@ test('wbtermEnvFor: injects LOOP_BROWSER_CDP_ENDPOINT from state file', () => {
   assert.equal(missing.LOOP_BROWSER_CDP_ENDPOINT, undefined);
 });
 
+test('wbtermEnvFor: automation runs never yank the workspace browser to front', () => {
+  // E-RSI spawns wbterm for every exec — without the gate each one raises the Chrome
+  // window (hostname probe + real command = 2+ bringToFronts per tool call).
+  const env = wbtermEnvFor(join(mkdtempSync(join(tmpdir(), 'ersi-wbterm-state-')), 'state.json'));
+  assert.equal(env.WBTERM_NO_BRING_TO_FRONT, '1');
+});
+
 test('ersi_workspace_browser tool: open + status actions with injected deps', async () => {
   const { server, port } = await fakeCdp([]);
   try {
