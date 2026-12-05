@@ -173,14 +173,18 @@ export async function createWebServer(opts: WebServerOpts): Promise<{ server: Re
           sendJson(res, 400, { error: 'kind must be user|system|card with payload object' });
           return;
         }
-        // card 事件只会出现在既有会话中（runId 由会话内工具产生）：chatId 必填 + runId 格式校验
+        // card 事件只会出现在既有会话中（runId 由会话内工具产生）：chatId 必填 + runId/cardKind 校验
         if (body.kind === 'card') {
           if (typeof body.chatId !== 'string' || !body.chatId) {
             sendJson(res, 400, { error: 'card events require chatId' });
             return;
           }
-          const runId = (body.payload as { runId?: string }).runId;
-          if (typeof runId !== 'string' || !validateRunId(runId)) {
+          const payload = body.payload as { runId?: string; cardKind?: string };
+          if (payload.cardKind !== 'job' && payload.cardKind !== 'ops') {
+            sendJson(res, 400, { error: 'cardKind must be job|ops' });
+            return;
+          }
+          if (typeof payload.runId !== 'string' || !validateRunId(payload.runId)) {
             sendJson(res, 400, { error: 'card events require a valid runId' });
             return;
           }
@@ -414,24 +418,33 @@ export async function createWebServer(opts: WebServerOpts): Promise<{ server: Re
           const alive = await liveJobFor(stateRoot, runId);
           if (phase === 'completed' || phase === 'failed') {
             // 终态总计帧：总步骤/轮次/起止时间（前端「共 N 轮 · M 步 · 用时 X」数据源）；
-            // endedAt 以 state.json finishedAt 为准并回写 index job meta
+            // endedAt 以 state.json finishedAt 为准并回写 index job meta。
+            // 重试/续跑翻转期防线：state.json 仍是上一次尝试的终态（新进程启动期才翻 running）——
+            // finishedAt 早于新 job 的 startedAt（或 finishedAt 缺失但 job 存活）→ 陈旧快照：
+            // 不发射总计、不回写 endedAt，继续轮询等新尝试的进度/终态。
             const meta = (await loadWebIndex(stateRoot)).jobs.find((j) => j.runId === runId && !j.endedAt);
             const finishedAt = typeof snapshot?.finishedAt === 'string' ? snapshot.finishedAt : undefined;
-            const endedAt = finishedAt ?? new Date().toISOString();
-            sseWrite(res, 'job', {
-              runId,
-              phase,
-              round: snapshot?.round ?? null,
-              step: snapshot?.step ?? null,
-              logTail: '',
-              size: since,
-              steps: typeof snapshot?.steps === 'number' ? snapshot.steps : null,
-              rounds: Array.isArray(snapshot?.rounds) ? snapshot.rounds.length : null,
-              startedAt: meta?.startedAt ?? null,
-              endedAt,
-            });
-            if (meta) await markJobEnded(stateRoot, runId, endedAt);
-            break;
+            const finishedMs = finishedAt ? Date.parse(finishedAt) : null;
+            const startedMs = meta ? Date.parse(meta.startedAt) : null;
+            const stale = meta && finishedMs !== null && startedMs !== null && finishedMs < startedMs;
+            const restarting = meta && finishedMs === null && alive;
+            if (!stale && !restarting) {
+              const endedAt = finishedAt ?? new Date().toISOString();
+              sseWrite(res, 'job', {
+                runId,
+                phase,
+                round: snapshot?.round ?? null,
+                step: snapshot?.step ?? null,
+                logTail: '',
+                size: since,
+                steps: typeof snapshot?.steps === 'number' ? snapshot.steps : null,
+                rounds: Array.isArray(snapshot?.rounds) ? snapshot.rounds.length : null,
+                startedAt: meta?.startedAt ?? null,
+                endedAt,
+              });
+              if (meta) await markJobEnded(stateRoot, runId, endedAt);
+              break;
+            }
           }
           if (phase === 'paused' && !alive) break;
           if (nullStrikes >= 3 && !alive) break;

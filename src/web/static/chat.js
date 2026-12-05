@@ -442,6 +442,9 @@ function resetToNewChat() {
   state.chatId = null;
   state.cursor = null;
   localStorage.removeItem('ersi.lastChatId'); // 新对话：不再恢复旧会话
+  state.shownOpsCards = new Set(); // 卡去重按会话隔离：新对话不受上一会话影响
+  persistedCards.clear();
+  abortJobCards(); // 新对话：中止上一会话遗留的 job 卡 SSE
   $('#timeline').textContent = '';
   $('#load-earlier').classList.add('hidden');
   syncSessionActive();
@@ -648,7 +651,7 @@ function finishTurn(payload = {}, target = timeline, at) {
   turnDone = true;
   const endMs = at ? Date.parse(at) : Date.now();
   const secs = Math.max(1, Math.round(((Number.isFinite(endMs) ? endMs : Date.now()) - turnStartedAt) / 1000));
-  const steps = typeof payload.steps === 'number' ? ` · 共 ${payload.steps} 步` : '';
+  const steps = typeof payload.steps === 'number' && payload.steps > 0 ? ` · 共 ${payload.steps} 步` : ''; // 0 步轮次保持现状单行
   const label = payload.paused ? `已暂停 · 用时 ${formatDuration(secs)}` : `本轮结束${steps} · 用时 ${formatDuration(secs)}`;
   if (anyToolStarted && toolGroup && toolGroup.target === target) {
     toolGroup.details.open = false; // 收拢隐藏思考与行动过程
@@ -707,7 +710,7 @@ function addToolItem(payload, target = timeline) {
   scrollBottom();
 }
 
-function addBubble(kind, payload, target = timeline, at) {
+function addBubble(kind, payload, target = timeline, at, live = true) {
   if (kind === 'tool') {
     addToolItem(payload, target);
     return null;
@@ -775,8 +778,8 @@ function addBubble(kind, payload, target = timeline, at) {
     } else {
       body.innerHTML = md(payload.note ?? '');
       div.classList.add('note');
-      // 排队提示：附「停止本会话」（中止当前轮 + 取消排队消息）
-      if (payload.queued) {
+      // 排队提示：附「停止本会话」（中止当前轮 + 取消排队消息）——只随直播流渲染，历史重放不带动作
+      if (payload.queued && live) {
         const actions = el('div', 'card-actions');
         const btn = el('button', 'secondary', '停止本会话');
         btn.addEventListener('click', () => {
@@ -970,18 +973,25 @@ async function appendConclusion(container, runId, phase) {
 }
 
 /** job 进度卡：快照渲染（历史重放/刷新）+ SSE 续显 + 终态总计与失败重试。
- *  target 线程化：历史分页页签容器内同样正确渲染。 */
+ *  target 线程化：历史分页页签容器内同样正确渲染。
+ *  SSE 连接按卡中止：换会话/新对话时 abort，不积累长连接。 */
+const jobCardAborts = new Set();
+
 function jobCard(runId, target = timeline, startedAt) {
   const body = el('div', 'card-body');
   const card = addCard('job', `执行进度 · ${runId}`, body, target);
   body.innerHTML = '<div class="job-line">phase: …</div><pre class="job-log"></pre>';
   const logEl = body.querySelector('.job-log');
   const lineEl = body.querySelector('.job-line');
-  // 历史重放：先取状态快照，终态直接渲染总计与结论（不再等 SSE）
+  const ctrl = new AbortController();
+  jobCardAborts.add(ctrl);
   void (async () => {
+    // 历史重放：先取状态快照，终态直接渲染总计与结论（不再挂 SSE 长连接）
+    let terminal = false;
     try {
       const { status, json } = await api(`/api/ops/status/${runId}`);
       if (status === 200 && json && (json.phase === 'completed' || json.phase === 'failed')) {
+        terminal = true;
         body.dataset.conclusionShown = '1';
         lineEl.textContent = `phase: ${json.phase}`;
         renderJobTotals(body, {
@@ -997,10 +1007,12 @@ function jobCard(runId, target = timeline, startedAt) {
     } catch {
       // 快照失败 → 交给 SSE 续显
     }
-  })();
-  void (async () => {
+    if (terminal) {
+      jobCardAborts.delete(ctrl);
+      return;
+    }
     try {
-      const res = await fetch(`/api/ops/jobs/${runId}/events`);
+      const res = await fetch(`/api/ops/jobs/${runId}/events`, { signal: ctrl.signal });
       const reader = res.body.getReader();
       const dec = new TextDecoder();
       let buf = '';
@@ -1029,21 +1041,28 @@ function jobCard(runId, target = timeline, startedAt) {
             actions.appendChild(btn);
             body.appendChild(actions);
           }
-          // 终态 → 总计 + 同窗口内联结论（conclusionShown 防重：SSE 重连/重复事件不二次渲染）
-          if ((payload.phase === 'completed' || payload.phase === 'failed') && !body.dataset.conclusionShown) {
+          // 终态以总计帧判定（陈旧 failed 快照帧不带 steps/rounds，不提前收卡）：
+          // 总计 + 同窗口内联结论（conclusionShown 防重：SSE 重连/重复事件不二次渲染）
+          if ((payload.phase === 'completed' || payload.phase === 'failed') && (payload.steps != null || payload.rounds != null) && !body.dataset.conclusionShown) {
             body.dataset.conclusionShown = '1';
-            if (payload.steps != null || payload.rounds != null) {
-              renderJobTotals(body, { rounds: payload.rounds ?? 0, steps: payload.steps ?? 0, startedAt: payload.startedAt ?? startedAt ?? null, endedAt: payload.endedAt, failed: payload.phase === 'failed', runId });
-            }
+            renderJobTotals(body, { rounds: payload.rounds ?? 0, steps: payload.steps ?? 0, startedAt: payload.startedAt ?? startedAt ?? null, endedAt: payload.endedAt, failed: payload.phase === 'failed', runId });
             if (payload.phase === 'completed') void appendConclusion(body, runId, payload.phase);
           }
         }
       }
     } catch {
-      // 连接中断 → 状态可经聊天「看下状态」查询
+      // 连接中断/中止 → 状态可经聊天「看下状态」查询
+    } finally {
+      jobCardAborts.delete(ctrl);
     }
   })();
   return card;
+}
+
+/** 换会话/新对话时中止所有 job 卡 SSE 连接（不积累长连接）。 */
+function abortJobCards() {
+  for (const c of jobCardAborts) c.abort();
+  jobCardAborts.clear();
 }
 
 /** job 卡终态总计：「共 N 轮 · M 步 · 用时 X」；失败附「重试」按钮（侧栏删除后的唯一入口）。 */
@@ -1060,18 +1079,29 @@ function renderJobTotals(body, { rounds, steps, startedAt, endedAt, failed, runI
   }
 }
 
-/** ops 卡重放：按实时状态渲染（草稿→批准 / 已冻结→执行 / 终态→完成标签 / 查询失败→不渲染）。 */
+/** ops 卡重放：同步建卡骨架（历史分页页签移动前已挂载），再按实时状态异步填充
+ * （草稿→批准 / 已冻结→执行 / 终态→完成标签 / 查询失败→状态未知）。 */
 async function renderOpsCard(runId, target = timeline) {
-  const plan = await api(`/api/plan/${runId}`);
-  const st = await api(`/api/ops/status/${runId}`);
+  const body = el('div', 'card-body');
+  addCard('ops', `操作 · ${runId}`, body, target);
+  body.innerHTML = md('_查询状态…_');
+  let plan, st;
+  try {
+    plan = await api(`/api/plan/${runId}`);
+    st = await api(`/api/ops/status/${runId}`);
+  } catch {
+    body.innerHTML = md('**状态查询失败，请稍后重试**');
+    return;
+  }
   const phase = st.status === 200 ? st.json?.phase : null;
   const mode = resolveOpsCardState(plan.status === 200, phase);
-  if (mode === 'missing') return;
-  const body = el('div', 'card-body');
   body.innerHTML = md(`**${runId}**`);
+  if (mode === 'missing') {
+    body.appendChild(el('div', 'ops-done', '状态未知，未渲染操作'));
+    return;
+  }
   if (mode === 'done') {
     body.appendChild(el('div', 'ops-done', phase === 'failed' ? '已失败 · 可在日志或报告中查看原因' : '已完成'));
-    addCard('ops', `操作 · ${runId}`, body, target);
     return;
   }
   const actions = el('div', 'card-actions');
@@ -1085,7 +1115,6 @@ async function renderOpsCard(runId, target = timeline) {
     actions.appendChild(btn);
   }
   body.appendChild(actions);
-  addCard('ops', `操作 · ${runId}`, body, target);
 }
 
 // ---------------------------------------------------------------- 卡持久化
@@ -1451,6 +1480,7 @@ async function openChat(chatId, createdAt) {
   state.cursor = null;
   state.shownOpsCards = new Set(); // 换会话后操作卡可重新弹出
   persistedCards.clear(); // 卡落盘去重按会话隔离（历史重放时回填）
+  abortJobCards(); // 换会话：中止旧会话视图遗留的 job 卡 SSE
   localStorage.setItem('ersi.lastChatId', chatId); // 刷新恢复当前会话
   syncSessionActive();
   $('#timeline').textContent = '';
@@ -1468,7 +1498,7 @@ async function openChat(chatId, createdAt) {
 
 function renderHistory(page) {
   resetToolGroup();
-  for (const ev of page.messages) addBubble(ev.kind, ev.payload, timeline, ev.at);
+  for (const ev of page.messages) addBubble(ev.kind, ev.payload, timeline, ev.at, false); // 历史重放：不带直播动作
   state.cursor = page.nextCursor;
 }
 
@@ -1479,7 +1509,7 @@ $('#load-earlier').addEventListener('click', async () => {
   const scrollTopBefore = scroller.scrollTop;
   const heightBefore = scroller.scrollHeight;
   const wrap = el('div', 'history-page');
-  for (const ev of json.messages) addBubble(ev.kind, ev.payload, wrap, ev.at);
+  for (const ev of json.messages) addBubble(ev.kind, ev.payload, wrap, ev.at, false); // 历史重放：不带直播动作
   while (wrap.firstChild) timeline.insertBefore(wrap.firstChild, timeline.firstChild);
   scroller.scrollTop = scrollTopBefore + (scroller.scrollHeight - heightBefore);
   state.cursor = json.nextCursor;
@@ -1637,11 +1667,13 @@ $('#modal-confirm').addEventListener('click', async () => {
   if (status === 200) {
     $('#app').classList.remove('hidden');
     await loadSessions();
-    // 刷新恢复：自动重新打开上次查看的会话（busy 状态由会话列表徽标 + ⏹ 入口承接）
+    // 刷新恢复：自动重新打开上次查看的会话（busy 状态由会话列表徽标 + ⏹ 入口承接）；
+    // 会话已删/不存在 → 清残留，避免每次刷新都打开幽灵会话
     const last = localStorage.getItem('ersi.lastChatId');
     if (last) {
       const meta = fullSessionList.find((c) => c.chatId === last);
-      void openChat(last, meta?.createdAt);
+      if (meta) void openChat(last, meta.createdAt);
+      else localStorage.removeItem('ersi.lastChatId');
     }
   } else {
     showLogin();

@@ -533,3 +533,44 @@ test('done 事件带 steps 与 durationMs；排队提示带 queued:true', async 
   const notice = events.find((e) => e.kind === 'system' && e.payload.note);
   assert.equal(notice.payload.queued, true, 'queue notice carries queued marker');
 });
+
+test('prompt 异常结束 → busy 清表，下一轮忙时段重新起表（不沿用旧值）', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'ersi-pihub-busyclear-'));
+  const record = [];
+  const hub = createPiHub({ stateRoot: root, user: 'admin', bindings: fakeBindings(record) });
+  const session = await hub.ensureChat('chat-1');
+  // 第一轮：执行中异常结束（tool start 后 reject）
+  session.prompt = async () => {
+    session.isStreaming = true;
+    session.emit({ type: 'tool_execution_start', toolName: 'bash', toolCallId: 't1', args: {} });
+    throw new Error('no model configured');
+  };
+  const events = [];
+  for await (const ev of hub.prompt('chat-1', 'first')) events.push(ev);
+  assert.ok(events.some((e) => e.kind === 'system' && e.payload.error), 'error surfaced');
+  session.isStreaming = false; // SDK 回到空闲
+  await new Promise((r) => setTimeout(r, 30));
+  // 第二轮：新忙时段必须重新起表
+  const t0 = Date.now();
+  session.prompt = async () => {
+    session.isStreaming = true;
+    session.emit({ type: 'tool_execution_start', toolName: 'bash', toolCallId: 't2', args: {} });
+  };
+  const gen2 = hub.prompt('chat-1', 'second');
+  await gen2.next(); // user 事件
+  await gen2.next(); // tool start 事件
+  const s = hub.chatStatus('chat-1');
+  assert.equal(s.busy, true);
+  assert.ok(s.startedAtMs >= t0, '新忙时段起表于第二轮开始，而非沿用异常轮的旧起点');
+});
+
+test('pauseChat: 忙且存在排队 → 同样清空排队（暂停后旧排队消息不复活）', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'ersi-pihub-pausequeue-'));
+  const record = [];
+  const hub = createPiHub({ stateRoot: root, user: 'admin', bindings: fakeBindings(record) });
+  const session = await hub.ensureChat('chat-1');
+  session.isStreaming = true;
+  session.pendingMessageCount = 1;
+  assert.equal(await hub.pauseChat('chat-1'), true);
+  assert.ok(record.some((r) => r && r.clearQueue === true), 'pause clears the queue too');
+});

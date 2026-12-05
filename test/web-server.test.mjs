@@ -431,6 +431,57 @@ test('GET /api/chat/sessions: 每项含 busy/steps/startedAtMs（来自 hub.chat
   assert.equal(c1.startedAtMs, 1700000000000, 'startedAtMs merged from hub');
 });
 
+test('POST /api/chat/events kind=card: 非法 cardKind → 400', async () => {
+  const { srv, secrets } = await startServer();
+  const login = await req(`${srv.url}/api/auth/login`, { method: 'POST', body: { token: secrets.token }, csrf: false });
+  const cookie = cookieValue(login.cookies);
+  await req(`${srv.url}/api/chat/events`, { method: 'POST', body: { chatId: 'c1', kind: 'user', payload: { text: 'x' } }, cookie });
+  const bad = await req(`${srv.url}/api/chat/events`, { method: 'POST', body: { chatId: 'c1', kind: 'card', payload: { cardKind: 'evil', runId: '20261202-040300-srv' } }, cookie });
+  assert.equal(bad.status, 400, 'malformed cardKind rejected');
+});
+
+test('jobs SSE: 重试翻转期（finishedAt 早于新 job startedAt）不发射终态总计、不回写 endedAt', async () => {
+  const { srv, secrets, llmRoot, root } = await startServer();
+  const runId = '20261202-040700-srv';
+  const runDir = setupRunDir(llmRoot, runId);
+  writeFileSync(join(runDir, 'plan.json'), '{}');
+  writeFileSync(
+    join(runDir, 'state.json'),
+    JSON.stringify({ runId, phase: 'failed', round: 1, step: 'judge', queue: [], winsInARow: {}, pendingConfirm: null, rounds: [{ round: 1, candidateId: 'c1', verdict: 'ROLLBACK', restored: true }], paused: null, steps: 4, finishedAt: '2026-12-04T05:00:00.000Z' }),
+  );
+  // 新尝试（重试）的 job meta：startedAt 晚于旧终态 finishedAt，pid 存活
+  const idx = await loadWebIndex(root);
+  idx.jobs.push({ runId, kind: 'resume', pid: process.pid, startedAt: '2026-12-04T06:00:00.000Z' });
+  await saveWebIndex(root, idx);
+  const login = await req(`${srv.url}/api/auth/login`, { method: 'POST', body: { token: secrets.token }, csrf: false });
+  const cookie = cookieValue(login.cookies);
+  const ctrl = new AbortController();
+  const res = await fetch(`${srv.url}/api/ops/jobs/${runId}/events`, { headers: { cookie: `ersi_session=${cookie}` }, signal: ctrl.signal });
+  const reader = res.body.getReader();
+  const dec = new TextDecoder();
+  let buf = '';
+  const firstFrame = await new Promise((resolve) => {
+    (async () => {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        const m = /^data: (.+)\n\n/s.exec(buf);
+        if (m) {
+          resolve(JSON.parse(m[1]));
+          break;
+        }
+      }
+    })().catch(() => {});
+  });
+  ctrl.abort(); // 断开：轮询继续但不再发射
+  assert.equal(firstFrame.kind, 'job');
+  assert.equal(firstFrame.payload.phase, 'failed');
+  assert.equal(firstFrame.payload.steps, undefined, '陈旧终态快照不发射总计帧');
+  const idx2 = await loadWebIndex(root);
+  assert.equal(idx2.jobs[0].endedAt, undefined, 'endedAt 不被陈旧终态回写');
+});
+
 test('POST /api/chat/events kind=card: 落 JSONL；非法 runId 400；card 无 chatId 400', async () => {
   const { srv, secrets, root } = await startServer();
   const login = await req(`${srv.url}/api/auth/login`, { method: 'POST', body: { token: secrets.token }, csrf: false });
@@ -813,6 +864,9 @@ test('job events SSE: survives null snapshots while job live, emits running then
     if (!alive) break;
   }
   assert.ok(sawCompleted, 'terminal snapshot emitted before stream close');
+  // 终态无 finishedAt + 存活 pid = 重试翻转期语义：流保持轮询（等新尝试写终态）。
+  // 客户端断开（cancel reader）→ 服务端 req close 退出轮询。
+  await reader.cancel();
 });
 
 test('GET /api/ops/pending: live job (pid alive) run classified active without state.json', async () => {

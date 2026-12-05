@@ -589,3 +589,14 @@ test('chat.js: card 事件落盘与重放标记', () => {
   assert.ok(js.includes('resolveOpsCardState'), 'ops card live-state rendering');
   assert.ok(js.includes('persistCard'), 'card persistence helper');
 });
+
+test('chat.js 审查修复标记: 终态按总计帧判定/同步建卡/去重隔离/排队按钮只随直播流/SSE 中止/恢复校验/0 步不显示', () => {
+  const js = readFileSync(join(staticDir, 'chat.js'), 'utf8');
+  assert.ok(js.includes('payload.rounds != null'), 'job 终态以总计帧判定（陈旧 failed 快照不提前收卡）');
+  assert.ok(js.includes('_查询状态…_'), 'ops 卡同步建卡（历史分页页签不丢卡）');
+  assert.equal((js.match(/persistedCards\.clear\(\)/g) ?? []).length, 2, '去重集合在换会话与新对话均重置');
+  assert.ok(js.includes('payload.queued && live'), '排队停止按钮只随直播流渲染');
+  assert.ok(js.includes('jobCardAborts'), 'job 卡 SSE 连接可中止');
+  assert.equal((js.match(/removeItem\('ersi\.lastChatId'\)/g) ?? []).length, 2, '恢复校验：会话不存在时清除残留');
+  assert.ok(js.includes('payload.steps > 0'), '0 步轮次保持现状单行');
+});

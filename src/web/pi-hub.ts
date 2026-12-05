@@ -303,6 +303,8 @@ export function createPiHub(opts: { stateRoot: string; user: string; bindings: P
             : { error: raw },
           at: new Date().toISOString(),
         }, true);
+        // 非排队流的异常结束：清忙时段（异常路径可能不回落 isStreaming，徽标会永挂）
+        if (!busy) st.busy = null;
       })
       .then(async () => {
         // 兜底：prompt 已结束但 done 标记从未到达（异常路径）→ 结束流，防挂起。
@@ -333,6 +335,8 @@ export function createPiHub(opts: { stateRoot: string; user: string; bindings: P
       if (ev.kind === 'assistant' && (ev.payload as { done?: boolean }).done) break;
     }
     await pending;
+    // 忙时段清表兜底：prompt 拒绝/无 agent run（无 settle 事件）时不留陈旧 busy——会话行徽标会永挂「进行中」
+    if (!session.isStreaming && session.pendingMessageCount === 0) st.busy = null;
   }
 
   async function disposeChat(chatId: string): Promise<void> {
@@ -342,11 +346,13 @@ export function createPiHub(opts: { stateRoot: string; user: string; bindings: P
     st.session = null;
   }
 
-  /** 暂停当前轮：忙态才生效（abort 中止本轮）；置 paused 标志并提示用户可发新消息继续。空闲/无会话幂等返回 false。 */
+  /** 暂停当前轮：忙态才生效（abort 中止本轮）；置 paused 标志并提示用户可发新消息继续。空闲/无会话幂等返回 false。
+   *  暂停同样清空排队：已暂停的会话里旧排队消息在下一轮才执行会让用户困惑（消息跑了但你不知道）。 */
   async function pauseChat(chatId: string): Promise<boolean> {
     const st = chatState(chatId);
     if (!st.session || st.session.isStreaming !== true) return false;
     st.pausedThisTurn = true;
+    st.session.clearQueue();
     enqueue(st, chatId, { seq: 0, kind: 'system', payload: { note: '本轮已暂停，可输入新消息继续。' }, at: new Date().toISOString() }, false);
     await st.session.abort();
     return true;
