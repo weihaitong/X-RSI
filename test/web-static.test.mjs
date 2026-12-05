@@ -507,10 +507,9 @@ test('static contract: 状态查询在原会话弹出执行/批准卡（runId= �
   assert.ok(js.includes('shownOpsCards'), 'per-session dedupe');
 });
 
-test('static contract: 重试按钮与单选点击即提交（failed 徽标随侧栏移除，重试入口在会话内）', () => {
+test('static contract: 重试按钮存在（failed 徽标随侧栏移除，重试入口在会话内）', () => {
   const js = readFileSync(join(staticDir, 'chat.js'), 'utf8');
   assert.ok(js.includes("'重试'"), 'retry button label (in-session error retry; job card retry added in card task)');
-  assert.ok(js.includes('submit.click()'), 'single-select option click submits directly');
 });
 
 test('input menu: @ file picker wired to /api/fs with debounce and keyboard guard', () => {
@@ -599,4 +598,15 @@ test('chat.js 审查修复标记: 终态按总计帧判定/同步建卡/去重�
   assert.ok(js.includes('jobCardAborts'), 'job 卡 SSE 连接可中止');
   assert.equal((js.match(/removeItem\('ersi\.lastChatId'\)/g) ?? []).length, 2, '恢复校验：会话不存在时清除残留');
   assert.ok(js.includes('payload.steps > 0'), '0 步轮次保持现状单行');
+});
+
+test('choices 卡片: 选择放入输入框而非立即发送', () => {
+  const js = readFileSync(join(staticDir, 'chat.js'), 'utf8');
+  assert.ok(!js.includes('submit.click()'), '单选不再点击即提交');
+  assert.ok(js.includes('已放入输入框'), '放框状态提示');
+  assert.ok(js.includes('composeAnswer'), '答案组装纯函数接入');
+  assert.ok(!js.includes('回复生成中'), '流式拦截移除');
+  assert.ok(!js.includes('card.dataset.submitted'), 'submitted 语义移除');
+  const css = readFileSync(join(staticDir, 'chat.css'), 'utf8');
+  assert.ok(!css.includes('data-submitted'), 'submitted 样式移除');
 });

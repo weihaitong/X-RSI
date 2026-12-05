@@ -445,7 +445,6 @@ body.dragging { user-select: none; cursor: col-resize; }
   cursor: pointer;
 }
 .choice-actions button.secondary { background: var(--panel); color: var(--accent); border: 1px solid var(--accent); }
-.choice-card[data-submitted="1"] { opacity: 0.7; pointer-events: none; }
 
 /* 滚动条常显：macOS 覆盖式滚动条默认不可见，长内容必须能看出可滚动 */
 *::-webkit-scrollbar { width: 8px; height: 8px; }

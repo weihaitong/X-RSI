@@ -2,7 +2,7 @@
 // 无框架无构建：原生 ES module；markdown 用 vendored marked + DOMPurify（XSS 消毒）。
 import { formatDuration, formatTokens } from './fmt.js';
 import { menuKeyAction, statusSummary, resumeCommandText, fileRefFor } from './input-menu.js';
-import { resolveOpsCardState, describeJobSnapshot } from './card-state.js';
+import { resolveOpsCardState, describeJobSnapshot, composeAnswer } from './card-state.js';
 /* global marked, DOMPurify */
 
 const $ = (sel) => document.querySelector(sel);
@@ -812,7 +812,6 @@ function captureChoicesState(bodyEl) {
   return {
     selected: [...card.querySelectorAll('.choice-option.selected')].map((o) => o.dataset.opt),
     custom: card.querySelector('.choice-custom input')?.value ?? '',
-    submitted: card.dataset.submitted === '1',
     skipped: false,
     status: card.querySelector('.choice-status')?.textContent ?? '',
   };
@@ -838,9 +837,18 @@ function renderChoices(bodyEl, prev = null) {
   }
 }
 
+/** choices 答案放入输入框：替换现有内容、聚焦、光标置尾——预填不发送，由用户确认后回车/点发送。 */
+function putIntoComposer(text) {
+  const input = $('#input');
+  input.value = text;
+  updateSendState();
+  input.focus();
+  const caret = text.length;
+  input.setSelectionRange(caret, caret);
+}
+
 function buildChoiceCard(spec, prev) {
   const card = el('div', 'choice-card');
-  if (prev?.submitted) card.dataset.submitted = '1';
   card.appendChild(el('div', 'choice-question', spec.question ?? ''));
   const multi = spec.multiSelect === true;
   const allowCustom = spec.allowCustom === true;
@@ -867,7 +875,6 @@ function buildChoiceCard(spec, prev) {
     row.appendChild(el('span', 'choice-label', o.label));
     if (o.recommended) row.appendChild(el('span', 'choice-badge', '推荐'));
     row.addEventListener('click', () => {
-      if (card.dataset.submitted === '1') return;
       custom.value = '';
       if (multi) {
         if (selected.has(id)) selected.delete(id);
@@ -877,11 +884,13 @@ function buildChoiceCard(spec, prev) {
       }
       sync();
       if (!multi) {
-        submit.click(); // 单选：点击选项即提交（页面点一下就走，不再需要二次确认）
+        // 单选：点击选项即预填输入框（可再点其他选项覆盖改选），不自动发送
+        putIntoComposer(composeAnswer(spec.options, [id], ''));
+        statusEl.textContent = '已放入输入框 · 可继续改选';
         return;
       }
       submit.focus();
-      statusEl.textContent = `已选 ${selected.size} 项 · 点「提交」发送回答`;
+      statusEl.textContent = `已选 ${selected.size} 项 · 点「提交」放入输入框`;
     });
     optsWrap.appendChild(row);
   }
@@ -892,7 +901,7 @@ function buildChoiceCard(spec, prev) {
     if (custom.value.trim() !== '') {
       selected.clear();
       sync();
-      statusEl.textContent = '将发送自定义回答 · 点「提交」';
+      statusEl.textContent = '将放入输入框 · 点「提交」';
     } else {
       statusEl.textContent = '';
     }
@@ -902,18 +911,11 @@ function buildChoiceCard(spec, prev) {
   const submit = el('button', '', '提交');
   const skip = el('button', 'secondary', '跳过');
   submit.addEventListener('click', () => {
-    if (card.dataset.submitted === '1') return;
-    if (state.streaming) {
-      statusEl.textContent = '回复生成中，请稍后提交';
-      return;
-    }
-    const answer = custom.value.trim()
-      || [...selected].map((id) => spec.options.find((o) => String(o.id ?? o.label) === id)?.label ?? id).join('、');
+    const answer = composeAnswer(spec.options, [...selected], custom.value);
     if (!answer) return;
-    card.dataset.submitted = '1';
-    // 选择以用户消息身份进入会话（走正常发送流：上屏 + 落盘 + 触发 Pi）
-    $('#input').value = answer;
-    void send();
+    // 选择预填进输入框（可继续改选覆盖），由用户确认后发送
+    putIntoComposer(answer);
+    statusEl.textContent = '已放入输入框 · 可继续改选';
   });
   skip.addEventListener('click', () => {
     bodyElOf(card).dataset.choicesSkipped = '1';

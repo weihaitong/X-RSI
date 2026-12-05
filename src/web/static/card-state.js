@@ -15,6 +15,16 @@ export function resolveOpsCardState(planExists, phase) {
   return 'frozen';
 }
 
+/** choices 选项卡答案组装：自定义文本非空优先（trim）；否则选中项 label 以「、」join；全空返回 ''。 */
+export function composeAnswer(options, selectedIds, custom) {
+  const customText = String(custom ?? '').trim();
+  if (customText) return customText;
+  const labels = (selectedIds ?? [])
+    .map((id) => options?.find((o) => String(o.id ?? o.label) === id)?.label ?? null)
+    .filter((l) => typeof l === 'string' && l !== '');
+  return labels.join('、');
+}
+
 /** job 卡总计文案：「共 N 轮 · M 步 · 用时 X」；endedAt 缺失时用当前时间（进行中快照）。 */
 export function describeJobSnapshot({ rounds, steps, startedAt, endedAt }) {
   const startMs = startedAt ? Date.parse(startedAt) : NaN;
