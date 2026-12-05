@@ -885,7 +885,9 @@ function buildChoiceCard(spec, prev) {
       sync();
       if (!multi) {
         // 单选：点击选项即预填输入框（可再点其他选项覆盖改选），不自动发送
-        putIntoComposer(composeAnswer(spec.options, [id], ''));
+        const answer = composeAnswer(spec.options, [id], '');
+        if (!answer) return; // 空 label 选项：不动作，不清空已输入草稿
+        putIntoComposer(answer);
         statusEl.textContent = '已放入输入框 · 可继续改选';
         return;
       }

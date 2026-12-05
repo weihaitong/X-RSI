@@ -609,4 +609,8 @@ test('choices 卡片: 选择放入输入框而非立即发送', () => {
   assert.ok(!js.includes('card.dataset.submitted'), 'submitted 语义移除');
   const css = readFileSync(join(staticDir, 'chat.css'), 'utf8');
   assert.ok(!css.includes('data-submitted'), 'submitted 样式移除');
+  assert.ok(js.includes('input.value = text'), 'putIntoComposer 覆盖写输入框（覆盖改选）');
+  assert.ok(js.includes("$('#send').addEventListener('click'"), '发送按钮处理器仍在（发送流不回归）');
+  assert.ok(js.includes('void send()'), '发送按钮仍走 send()');
+  assert.equal((js.match(/if \(!answer\) return;/g) ?? []).length, 2, '单选与提交路径均带空答案守卫');
 });
